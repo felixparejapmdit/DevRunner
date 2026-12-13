@@ -1,0 +1,159 @@
+import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { randomUUID } from 'node:crypto'
+import { stat } from 'node:fs/promises'
+import { basename, join, relative, resolve, isAbsolute } from 'node:path'
+import { detect } from './detect'
+import { allocatePort, isPortFree } from './ports'
+import { activePorts, getLog, getRuntime, initRunner, isActive, start, stop, stopAllSync } from './runner'
+import { killAllPty, killPty, openPty, resizePty, writePty } from './pty'
+import { createPreview } from './preview'
+import { loadProjects, saveProjects } from './store'
+import type { Bounds, Project } from '../shared/types'
+
+if (process.env.DEVRUNNER_DATA_DIR) app.setPath('userData', process.env.DEVRUNNER_DATA_DIR) // isolated data for tests
+
+let win: BrowserWindow | null = null
+let projects: Project[] = []
+
+const send = (ch: string, ...args: unknown[]) => { if (win && !win.isDestroyed()) win.webContents.send(ch, ...args) }
+const views = () => projects.map((p) => ({ ...p, ...getRuntime(p.id) }))
+const broadcast = () => send('projects', views())
+const persist = () => { saveProjects(projects); broadcast() }
+const openExternal = (url: string) => { if (/^https?:\/\//i.test(url)) void shell.openExternal(url) }
+
+function find(id: string): Project {
+  const p = projects.find((x) => x.id === id)
+  if (!p) throw new Error('Unknown project')
+  return p
+}
+
+// Port allocation runs one request at a time, so two projects can never be handed the same port.
+let queue: Promise<unknown> = Promise.resolve()
+function serial<T>(fn: () => Promise<T>): Promise<T> {
+  const r = queue.then(fn)
+  queue = r.catch(() => {})
+  return r
+}
+/** Every port held by another registered project, plus ports running projects actually bound. */
+const takenPorts = (exceptId?: string) =>
+  new Set([...projects.filter((p) => p.id !== exceptId).map((p) => p.port), ...activePorts()])
+
+function addPaths(paths: string[]) {
+  return serial(async () => {
+    const added: string[] = []
+    const skipped: string[] = []
+    for (const raw of paths) {
+      if (typeof raw !== 'string' || !raw) continue
+      const dir = resolve(raw)
+      const name = basename(dir)
+      if (projects.some((p) => p.path.toLowerCase() === dir.toLowerCase())) { skipped.push(`${name} (already added)`); continue }
+      if (!(await stat(dir).then((s) => s.isDirectory(), () => false))) { skipped.push(`${name} (not a folder)`); continue }
+      const detected = await detect(dir)
+      const port = await allocatePort(takenPorts(), detected.ports)
+      projects.push({ id: randomUUID(), name, path: dir, port, command: detected.command, cwd: '', env: {}, detected })
+      added.push(name)
+    }
+    if (added.length) persist()
+    return { added, skipped }
+  })
+}
+
+async function play(id: string) {
+  const p = find(id)
+  if (isActive(id)) return
+  // If something outside DevRunner grabbed this port, move to the next unique free port (never kill the other process).
+  await serial(async () => {
+    if (await isPortFree(p.port)) return
+    const old = p.port
+    p.port = await allocatePort(takenPorts(p.id))
+    saveProjects(projects)
+    send('notice', `${p.name}: port ${old} is in use by another program. Switched to ${p.port}.`)
+  })
+  start(p, p.port)
+}
+
+function update(id: string, patch: { command?: unknown; cwd?: unknown; port?: unknown; env?: unknown }) {
+  const p = find(id)
+  const next = { ...p }
+  if (patch.command !== undefined) next.command = String(patch.command).trim()
+  if (patch.cwd !== undefined) {
+    const cwd = String(patch.cwd).trim()
+    const rel = relative(p.path, resolve(p.path, cwd))
+    if (rel.startsWith('..') || isAbsolute(rel)) throw new Error('Working directory must be inside the project folder')
+    next.cwd = rel
+  }
+  if (patch.port !== undefined && patch.port !== p.port) {
+    const port = Number(patch.port)
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Port must be a whole number from 1024 to 65535')
+    const owner = projects.find((x) => x.id !== id && x.port === port)
+    if (owner) throw new Error(`Port ${port} is already assigned to ${owner.name}`)
+    next.port = port
+  }
+  if (patch.env !== undefined) {
+    const env: Record<string, string> = {}
+    for (const [k, v] of Object.entries(patch.env as Record<string, unknown>)) {
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) throw new Error(`Invalid environment variable name: ${k}`)
+      env[k] = String(v)
+    }
+    next.env = env
+  }
+  Object.assign(p, next)
+  persist()
+}
+
+async function remove(id: string) {
+  find(id)
+  await stop(id)
+  killPty(id)
+  projects = projects.filter((p) => p.id !== id) // record only; files on disk are never touched
+  persist()
+}
+
+function createWindow() {
+  win = new BrowserWindow({
+    width: 1440, height: 920, minWidth: 960, minHeight: 620,
+    show: false, autoHideMenuBar: true, title: 'DevRunner', backgroundColor: '#09090b',
+    webPreferences: { preload: join(__dirname, '../preload/index.js'), sandbox: true, contextIsolation: true, nodeIntegration: false }
+  })
+  win.once('ready-to-show', () => win?.show())
+  win.webContents.setWindowOpenHandler(({ url }) => { openExternal(url); return { action: 'deny' } })
+  win.webContents.on('will-navigate', (e) => e.preventDefault()) // dropped files/links must not replace the app
+
+  const preview = createPreview(win, send, openExternal)
+  ipcMain.handle('preview:load', (_e, url: string) => preview.load(url))
+  ipcMain.on('preview:bounds', (_e, b: Bounds) => preview.bounds(b))
+  ipcMain.on('preview:hide', () => preview.hide())
+  ipcMain.on('preview:nav', (_e, action) => preview.nav(action))
+  ipcMain.handle('preview:url', () => preview.currentUrl())
+
+  if (!app.isPackaged && process.env.ELECTRON_RENDERER_URL) void win.loadURL(process.env.ELECTRON_RENDERER_URL)
+  else void win.loadFile(join(__dirname, '../renderer/index.html'))
+}
+
+app.whenReady().then(() => {
+  projects = loadProjects()
+  initRunner({ onChange: broadcast, onLog: (id, chunk) => send('logs', id, chunk) })
+
+  ipcMain.handle('projects:list', () => views())
+  ipcMain.handle('projects:pick', async () => {
+    const r = await dialog.showOpenDialog(win!, { title: 'Add project folders', properties: ['openDirectory', 'multiSelections'] })
+    return r.canceled ? { added: [], skipped: [] } : addPaths(r.filePaths)
+  })
+  ipcMain.handle('projects:add', (_e, paths: string[]) => addPaths(Array.isArray(paths) ? paths : []))
+  ipcMain.handle('projects:update', (_e, id: string, patch) => update(id, patch ?? {}))
+  ipcMain.handle('projects:remove', (_e, id: string) => remove(id))
+  ipcMain.handle('run:play', (_e, id: string) => play(id))
+  ipcMain.handle('run:pause', (_e, id: string) => stop(find(id).id))
+  ipcMain.handle('run:logs', (_e, id: string) => getLog(id))
+  ipcMain.handle('shell:openFolder', (_e, id: string) => shell.openPath(find(id).path))
+  ipcMain.handle('shell:openExternal', (_e, url: string) => openExternal(String(url)))
+  ipcMain.handle('pty:open', (_e, id: string) => { const p = find(id); openPty(id, join(p.path, p.cwd || ''), send) })
+  ipcMain.on('pty:write', (_e, id: string, data: string) => writePty(id, String(data)))
+  ipcMain.on('pty:resize', (_e, id: string, cols: number, rows: number) => resizePty(id, cols, rows))
+  ipcMain.on('pty:kill', (_e, id: string) => killPty(id))
+
+  createWindow()
+})
+
+app.on('before-quit', () => { stopAllSync(); killAllPty() })
+app.on('window-all-closed', () => app.quit())

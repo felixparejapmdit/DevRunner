@@ -1,0 +1,88 @@
+import { test, expect, _electron as electron, type ElectronApplication, type Page } from '@playwright/test'
+import { cpSync, mkdtempSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import net from 'node:net'
+import { isListening } from '../../src/main/ports'
+
+const root = join(__dirname, '../..')
+const dataDir = mkdtempSync(join(tmpdir(), 'devrunner-e2e-data-'))
+const work = mkdtempSync(join(tmpdir(), 'devrunner-e2e-proj-'))
+const alpha = join(work, 'alpha')
+const beta = join(work, 'beta')
+cpSync(join(root, 'tests/fixtures/node-app'), alpha, { recursive: true })
+cpSync(join(root, 'tests/fixtures/node-app'), beta, { recursive: true })
+
+let app: ElectronApplication
+let win: Page
+const launch = async () => {
+  app = await electron.launch({ args: ['.'], cwd: root, env: { ...process.env, DEVRUNNER_DATA_DIR: dataDir } })
+  win = await app.firstWindow()
+}
+const row = (name: string) => win.getByTestId(`row-${name}`)
+const portOf = async (name: string) => Number((await row(name).getByTestId('port').innerText()).replace(':', ''))
+/** URLs currently loaded in any webContents (the live preview is a separate WebContentsView). */
+const loadedUrls = () => app.evaluate(({ webContents }) => webContents.getAllWebContents().map((w) => w.getURL()))
+const previewText = (url: string) =>
+  app.evaluate(({ webContents }, u) => webContents.getAllWebContents().find((w) => w.getURL().startsWith(u))?.executeJavaScript('document.body.innerText'), url)
+
+test.describe.serial('DevRunner', () => {
+  test.beforeAll(launch)
+  test.afterAll(() => app?.close())
+
+  test('registers folders, detects the stack and assigns unique ports', async () => {
+    const r = await win.evaluate((paths) => window.api.addPaths(paths), [alpha, beta])
+    expect(r.added).toEqual(['alpha', 'beta'])
+    await expect(row('alpha')).toContainText('Node')
+    await expect(row('alpha').getByTestId('status')).toHaveText(/Paused/)
+    expect(await portOf('alpha')).not.toBe(await portOf('beta'))
+    // Registering the same folder again is refused.
+    const again = await win.evaluate((p) => window.api.addPaths([p]), alpha)
+    expect(again.skipped[0]).toContain('already added')
+  })
+
+  test('Play runs the project and the live preview shows the running site', async () => {
+    const port = await portOf('alpha')
+    await win.getByRole('button', { name: 'Play alpha' }).click()
+    await expect(row('alpha').getByTestId('status')).toHaveText(/Running/, { timeout: 60_000 })
+    await expect(row('alpha')).toContainText(`http://localhost:${port}`)
+    await expect(win.getByTestId('workspace')).toBeVisible()
+    await expect(win.getByTestId('preview-url')).toHaveValue(new RegExp(`localhost:${port}`))
+    await expect.poll(loadedUrls, { timeout: 15_000 }).toContainEqual(expect.stringContaining(`localhost:${port}`))
+    await expect.poll(() => previewText(`http://localhost:${port}`), { timeout: 15_000 }).toContain('Hello from alpha')
+    await win.screenshot({ path: join(root, 'test-results/running.png') })
+  })
+
+  test('Pause kills the process tree and frees the port', async () => {
+    const port = await portOf('alpha')
+    await win.getByRole('button', { name: 'Pause alpha' }).click()
+    await expect(row('alpha').getByTestId('status')).toHaveText(/Paused/, { timeout: 20_000 })
+    expect(await isListening(port)).toBe(false)
+  })
+
+  test('a port taken by another program is replaced by a new unique port on Play', async () => {
+    const old = await portOf('beta')
+    const squatter = await new Promise<net.Server>((res) => { const s = net.createServer(); s.listen(old, '127.0.0.1', () => res(s)) })
+    try {
+      await win.getByRole('button', { name: 'Play beta' }).click()
+      await expect(win.getByRole('status').filter({ hasText: 'in use by another program' })).toBeVisible({ timeout: 10_000 })
+      await expect(row('beta').getByTestId('status')).toHaveText(/Running/, { timeout: 60_000 })
+      const now = await portOf('beta')
+      expect(now).not.toBe(old)
+      expect(now).not.toBe(await portOf('alpha'))
+      await expect.poll(() => previewText(`http://localhost:${now}`), { timeout: 15_000 }).toContain('Hello from beta')
+    } finally {
+      squatter.close()
+    }
+    await win.getByRole('button', { name: 'Pause beta' }).click()
+    await expect(row('beta').getByTestId('status')).toHaveText(/Paused/, { timeout: 20_000 })
+  })
+
+  test('projects and ports persist across restarts', async () => {
+    const before = [await portOf('alpha'), await portOf('beta')]
+    await app.close()
+    await launch()
+    await expect(row('alpha')).toBeVisible()
+    expect([await portOf('alpha'), await portOf('beta')]).toEqual(before)
+  })
+})
