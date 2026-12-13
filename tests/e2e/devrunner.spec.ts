@@ -102,12 +102,61 @@ test.describe.serial('DevRunner', () => {
     await win.evaluate((p) => window.api.addPaths([p]), gamma)
     await expect(row('gamma')).toContainText('Dependencies missing')
     await win.getByRole('button', { name: 'Play gamma' }).click()
+    await expect(row('gamma').getByTestId('phase')).toHaveText(/Installing deps/, { timeout: 20_000 })
     await expect(row('gamma').getByTestId('status')).toHaveText(/Running/, { timeout: 120_000 })
     const port = await portOf('gamma')
     await expect.poll(() => previewText(`http://localhost:${port}`), { timeout: 15_000 }).toContain('Hello from gamma (deps installed)')
     await expect(row('gamma')).not.toContainText('Dependencies missing') // re-detected after install
     await win.getByRole('button', { name: 'Pause gamma' }).click()
     await expect(row('gamma').getByTestId('status')).toHaveText(/Paused/, { timeout: 20_000 })
+  })
+
+  test('a folder with only a nested web page is served by the built-in static server', async () => {
+    const delta = join(work, 'delta')
+    mkdirSync(join(delta, 'site'), { recursive: true })
+    writeFileSync(join(delta, 'README.md'), '# docs')
+    writeFileSync(join(delta, 'site/index.html'), '<h1>Hello from delta static</h1>')
+    await win.evaluate((p) => window.api.addPaths([p]), delta)
+    await expect(row('delta')).toContainText('Static')
+    await win.getByRole('button', { name: 'Play delta' }).click()
+    await expect(row('delta').getByTestId('status')).toHaveText(/Running/, { timeout: 30_000 })
+    const port = await portOf('delta')
+    await expect.poll(() => previewText(`http://127.0.0.1:${port}`), { timeout: 15_000 }).toContain('Hello from delta static')
+    const saved = await win.evaluate(async () => (await window.api.list()).find((p) => p.name === 'delta'))
+    expect([saved?.cwd, saved?.verified]).toEqual(['site', true]) // the working run is saved as the default
+    await win.getByRole('button', { name: 'Pause delta' }).click()
+    await expect(row('delta').getByTestId('status')).toHaveText(/Paused/, { timeout: 20_000 })
+  })
+
+  test('a CLI that exits 0 without a port shows Completed, not Failed', async () => {
+    const eps = join(work, 'epsilon')
+    mkdirSync(eps, { recursive: true })
+    writeFileSync(join(eps, 'package.json'), JSON.stringify({ name: 'epsilon', scripts: { start: 'node -e "console.log(42)"' } }))
+    await win.evaluate((p) => window.api.addPaths([p]), eps)
+    await win.getByRole('button', { name: 'Play epsilon' }).click()
+    await expect(row('epsilon').getByTestId('status')).toHaveText(/Completed/, { timeout: 60_000 })
+    await expect(row('epsilon')).toContainText('Completed (CLI exit 0)')
+    await expect(row('epsilon').getByTestId('recovery')).toHaveCount(0)
+  })
+
+  test('a failed row offers recovery; Auto-Detect & Retry restores the detected command', async () => {
+    const zeta = join(work, 'zeta')
+    cpSync(join(root, 'tests/fixtures/node-app'), zeta, { recursive: true })
+    await win.evaluate(async (p) => {
+      await window.api.addPaths([p])
+      const z = (await window.api.list()).find((x) => x.name === 'zeta')!
+      await window.api.update(z.id, { command: 'node missing-file.js' })
+    }, zeta)
+    await win.getByRole('button', { name: 'Play zeta' }).click()
+    await expect(row('zeta').getByTestId('status')).toHaveText(/Failed/, { timeout: 60_000 })
+    const recovery = row('zeta').getByTestId('recovery')
+    for (const label of ['Auto-Detect & Retry', 'Pick Script/File', 'Fix with Claude Code']) await expect(recovery.getByRole('button', { name: label })).toBeVisible()
+    await recovery.getByRole('button', { name: 'Auto-Detect & Retry' }).click()
+    await expect(row('zeta').getByTestId('status')).toHaveText(/Running/, { timeout: 60_000 })
+    const zport = await portOf('zeta')
+    await expect.poll(() => previewText(`http://localhost:${zport}`), { timeout: 15_000 }).toContain('Hello from zeta')
+    await win.getByRole('button', { name: 'Pause zeta' }).click()
+    await expect(row('zeta').getByTestId('status')).toHaveText(/Paused/, { timeout: 20_000 })
   })
 
   test('projects and ports persist across restarts', async () => {

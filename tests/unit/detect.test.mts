@@ -51,7 +51,9 @@ test('Python, PHP, Rust, Docker stacks', async () => {
   assert.equal((await detect(project({ 'index.php': '' }))).command, 'php -S localhost:{PORT}')
   assert.equal((await detect(project({ 'Cargo.toml': '[package]' }))).stack, 'Rust')
   assert.deepEqual((await detect(project({ 'docker-compose.yml': 'ports:\n  - "8081:80"' }))).ports, [8081])
-  assert.equal((await detect(project({ 'README.md': '' }))).stack, 'Unknown')
+  // Nothing runnable: browse the files with the built-in static server instead of failing.
+  const docs = await detect(project({ 'README.md': '' }))
+  assert.deepEqual([docs.stack, docs.command], ['Static', 'devrunner-static .'])
 })
 
 test('real-world layouts: Laravel with Vite assets, test-only package.json, static sites', async () => {
@@ -61,10 +63,29 @@ test('real-world layouts: Laravel with Vite assets, test-only package.json, stat
   assert.equal((await detect(project({ 'package.json': testOnly, 'compose.yaml': 'services: {}' }))).stack, 'Docker')
   const staticSite = await detect(project({ 'package.json': testOnly, 'index.html': '<h1>hi</h1>' }))
   assert.equal(staticSite.stack, 'Static')
-  assert.match(staticSite.command, /^python3? -m http\.server \{PORT\}$/)
+  assert.equal(staticSite.command, 'devrunner-static .')
   const lib = await detect(project({ 'package.json': testOnly }))
-  assert.equal(lib.stack, 'Node') // nothing better found: keep scripts for the run-config drawer
+  assert.equal(lib.command, 'devrunner-static .') // nothing better found: serve the folder, keep scripts for the drawer
   assert.deepEqual(lib.scripts, ['test:e2e'])
+  const built = await detect(project({ 'dist/index.html': '', 'index.html': '' }))
+  assert.equal(built.command, 'devrunner-static dist') // a build output wins over the source page
+})
+
+test('deep probe finds a runnable app in a subfolder (2 levels), skipping node_modules', async () => {
+  const nested = await detect(project({
+    'README.md': '',
+    'node_modules/x/package.json': JSON.stringify({ scripts: { dev: 'vite' } }),
+    'apps/web/package.json': JSON.stringify({ scripts: { dev: 'vite' }, devDependencies: { vite: '8' } }),
+    'apps/web/node_modules/.keep': ''
+  }))
+  assert.equal(nested.stack, 'Vite')
+  assert.equal(nested.cwd, 'apps/web')
+  assert.equal(nested.command, 'npm run dev -- --port {PORT} --strictPort')
+  const site = await detect(project({ 'examples/index.html': '' }))
+  assert.deepEqual([site.stack, site.command, site.cwd], ['Static', 'devrunner-static .', 'examples'])
+  const tooDeep = await detect(project({ 'a/b/c/manage.py': '' }))
+  assert.equal(tooDeep.command, 'devrunner-static .')
+  assert.equal(tooDeep.cwd, undefined)
 })
 
 test('Cargo workspace runs the server crate, not plain cargo run', async () => {

@@ -3,8 +3,9 @@ import { execFile, execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
-import { basename, join, relative, resolve, isAbsolute } from 'node:path'
-import { detect } from './detect'
+import { basename, dirname, extname, join, relative, resolve, isAbsolute } from 'node:path'
+import { detect, STATIC_CMD } from './detect'
+import { resolveWindowsPath } from './env'
 import { allocatePort, isPortFree } from './ports'
 import { activePorts, getLog, getRuntime, initRunner, isActive, markStarting, start, stop, stopAllSync } from './runner'
 import { killAllPty, killPty, openPty, resizePty, writePty } from './pty'
@@ -22,7 +23,7 @@ if (process.platform !== 'win32') {
     const path = out.split('__DR__')[1]
     if (path) process.env.PATH = path
   } catch { /* keep the inherited PATH */ }
-}
+} else process.env.PATH = resolveWindowsPath()
 
 // If DevRunner itself was launched from an AI agent's terminal, don't pass "you are inside an agent" markers to the
 // dev servers and terminals the user starts: Next.js then stops with an agent-only upgrade notice, and `claude`
@@ -72,7 +73,7 @@ function addPaths(paths: string[]) {
       if (!(await stat(dir).then((s) => s.isDirectory(), () => false))) { skipped.push(`${name} (not a folder)`); continue }
       const detected = await detect(dir)
       const port = await allocatePort(takenPorts(), detected.ports)
-      projects.push({ id: randomUUID(), name, path: dir, port, command: detected.command, cwd: '', env: {}, detected })
+      projects.push({ id: randomUUID(), name, path: dir, port, command: detected.command, cwd: detected.cwd ?? '', env: {}, detected })
       added.push(name)
     }
     if (added.length) persist()
@@ -80,13 +81,52 @@ function addPaths(paths: string[]) {
   })
 }
 
-/** Re-read the folder; adopt the new detected command unless the user customized it. */
-async function redetect(p: Project) {
+/**
+ * Re-read the folder; adopt the new detected command and folder unless the user customized them or a run already
+ * verified them. `force` (Auto-Detect & Retry) resets both to detection.
+ */
+async function redetect(p: Project, force = false) {
   if (!existsSync(p.path)) return
   const d = await detect(p.path).catch(() => null)
   if (!d) return
-  if (p.command === p.detected.command) p.command = d.command
+  if (force || (!p.verified && p.command === p.detected.command)) p.command = d.command
+  if (force || (!p.verified && p.cwd === (p.detected.cwd ?? ''))) p.cwd = d.cwd ?? ''
+  if (force) p.verified = false
   p.detected = d
+}
+
+/** Auto-Detect & Retry: forget the saved run config, detect again from scratch, then Play. */
+async function retry(id: string) {
+  const p = find(id)
+  if (isActive(id)) await stop(id)
+  await redetect(p, true)
+  persist()
+  return play(id)
+}
+
+/** Pick Script/File: run the file the user chose (a script, or an HTML page to serve). */
+async function pickFile(id: string) {
+  const p = find(id)
+  const r = await dialog.showOpenDialog(win!, { title: `Choose what to run for ${p.name}`, defaultPath: p.path, properties: ['openFile'] })
+  if (r.canceled || !r.filePaths[0]) return false
+  const file = r.filePaths[0]
+  const name = `"${basename(file)}"`
+  const ext = extname(file).toLowerCase()
+  const isWin = process.platform === 'win32'
+  const command = ['.js', '.mjs', '.cjs'].includes(ext) ? `node ${name}`
+    : ext === '.py' ? `${isWin ? 'python' : 'python3'} ${name}`
+    : ['.html', '.htm'].includes(ext) ? `${STATIC_CMD} .`
+    : ['.bat', '.cmd'].includes(ext) ? name
+    : ext === '.ps1' ? `powershell -NoProfile -ExecutionPolicy Bypass -File ${name}`
+    : ext === '.sh' ? `${isWin ? 'bash' : 'sh'} ${name}`
+    : null
+  if (!command) throw new Error('Choose a .js, .py, .html, .bat, .cmd, .ps1 or .sh file')
+  if (isActive(id)) await stop(id)
+  update(id, { command, cwd: relative(p.path, dirname(file)) }) // also rejects files outside the project folder
+  p.verified = false
+  persist()
+  await play(id)
+  return true
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -197,14 +237,17 @@ app.whenReady().then(() => {
   initRunner({
     onChange: (id) => {
       broadcast()
-      // Once a run that installed dependencies is up, refresh detection so the "missing" warning clears.
       const p = projects.find((x) => x.id === id)
-      if (p?.detected.installHint && getRuntime(id).status === 'Running') void redetect(p).then(persist)
+      if (!p || getRuntime(id).status !== 'Running') return
+      // A run that reached Running is the verified default from now on (Play reuses it as is).
+      if (!p.verified) { p.verified = true; persist() }
+      // Once a run that installed dependencies is up, refresh detection so the "missing" warning clears.
+      if (p.detected.installHint) void redetect(p).then(persist)
     },
     onLog: (id, chunk) => send('logs', id, chunk)
   })
   // Projects registered by an older version pick up improved detection automatically.
-  void Promise.all(projects.map(redetect)).then(persist)
+  void Promise.all(projects.map((p) => redetect(p))).then(persist)
 
   ipcMain.handle('projects:list', () => views())
   ipcMain.handle('projects:pick', async () => {
@@ -215,6 +258,8 @@ app.whenReady().then(() => {
   ipcMain.handle('projects:update', (_e, id: string, patch) => update(id, patch ?? {}))
   ipcMain.handle('projects:remove', (_e, id: string) => remove(id))
   ipcMain.handle('run:play', (_e, id: string) => play(id))
+  ipcMain.handle('run:retry', (_e, id: string) => retry(id))
+  ipcMain.handle('run:pickFile', (_e, id: string) => pickFile(id))
   ipcMain.handle('run:pause', (_e, id: string) => stop(find(id).id))
   ipcMain.handle('run:logs', (_e, id: string) => getLog(id))
   ipcMain.handle('shell:openFolder', (_e, id: string) => shell.openPath(find(id).path))

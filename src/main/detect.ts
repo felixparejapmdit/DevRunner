@@ -1,6 +1,6 @@
 // Read-only project detection: reads config files, never writes or executes anything.
-import { readFile, access } from 'node:fs/promises'
-import { join } from 'node:path'
+import { readFile, readdir, access } from 'node:fs/promises'
+import { join, relative } from 'node:path'
 import type { Detected } from '../shared/types'
 
 const exists = (p: string) => access(p).then(() => true, () => false)
@@ -27,7 +27,47 @@ export function composePorts(compose: string): number[] {
   return [...new Set([...compose.matchAll(re)].map((m) => Number(m[1])).filter((n) => n >= 1024 && n <= 65535))]
 }
 
+/** Command for DevRunner's built-in static file server; the argument is the folder to serve, relative to cwd. */
+export const STATIC_CMD = 'devrunner-static'
+const PROBE_SKIP = new Set(['node_modules', 'target', 'venv', '__pycache__'])
+
+/**
+ * Detect how to run a project folder. Never returns an empty command:
+ * 1. the folder itself, 2. a runnable subfolder up to 2 levels deep, 3. browse the folder with the static server.
+ */
 export async function detect(dir: string): Promise<Detected> {
+  const root = await detectAt(dir)
+  if (root.command) return root
+  const found = await probe(dir)
+  if (found) return { ...found, gitRemote: root.gitRemote }
+  return { ...root, stack: 'Static', command: `${STATIC_CMD} .` } // docs/assets only: browse the files
+}
+
+async function subdirs(dir: string): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+  return entries.filter((e) => e.isDirectory() && !e.name.startsWith('.') && !PROBE_SKIP.has(e.name)).map((e) => join(dir, e.name)).sort()
+}
+
+/** Breadth-first, 2 levels: a framework project wins over a static site; shallower wins over deeper. */
+async function probe(root: string): Promise<Detected | undefined> {
+  let level = await subdirs(root)
+  let staticHit: Detected | undefined
+  for (let depth = 1; depth <= 2 && level.length; depth++) {
+    const next: string[] = []
+    for (const dir of level) {
+      const d = await detectAt(dir)
+      const hit = { ...d, cwd: relative(root, dir).replaceAll('\\', '/') }
+      if (d.command && d.stack !== 'Static') return hit
+      if (d.command && !staticHit) staticHit = hit
+      if (depth < 2) next.push(...(await subdirs(dir)))
+    }
+    level = next
+  }
+  return staticHit
+}
+
+/** Detection for one folder only; command is '' when nothing runnable is found there. */
+async function detectAt(dir: string): Promise<Detected> {
   const f = (name: string) => join(dir, name)
   const [pkgRaw, gitCfg, envRaw, viteCfg, compose, pyproject, reqs, hasArtisan, hasManage, hasCargo, hasComposer, hasIndexPhp, hasIndexHtml] =
     await Promise.all([
@@ -121,6 +161,11 @@ export async function detect(dir: string): Promise<Detected> {
   }
   if (compose.trim()) return { ...base, stack: 'Docker', packageManager: 'docker', command: 'docker compose up', ports: composePorts(compose) }
   if (hasComposer || hasIndexPhp) return { ...base, stack: 'PHP', packageManager: 'php', command: 'php -S localhost:{PORT}', ports: findPorts(envPort) }
-  if (hasIndexHtml) return { ...base, stack: 'Static', packageManager: '', command: `${sysPython} -m http.server {PORT}`, ports: [] }
+  // Frontend/docs assets: serve the built output when present, else the folder itself.
+  for (const out of ['dist', 'build', 'public']) {
+    if (await exists(join(dir, out, 'index.html'))) return { ...(node ?? base), stack: 'Static', packageManager: node?.packageManager ?? '', command: `${STATIC_CMD} ${out}`, ports: [] }
+  }
+  const hasHtml = hasIndexHtml || (await readdir(dir).catch(() => [] as string[])).some((n) => /\.html?$/i.test(n))
+  if (hasHtml) return { ...(node ?? base), stack: 'Static', packageManager: node?.packageManager ?? '', command: `${STATIC_CMD} .`, ports: [] }
   return node ?? { ...base, stack: 'Unknown', packageManager: '', command: '', ports: [] }
 }

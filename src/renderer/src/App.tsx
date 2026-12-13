@@ -10,7 +10,8 @@ const STATUS_STYLE: Record<Status, string> = {
   Starting: 'bg-amber-500/15 text-amber-600 dark:text-amber-400 animate-pulse',
   Running: 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400',
   Stopping: 'bg-amber-500/15 text-amber-600 dark:text-amber-400',
-  Failed: 'bg-red-500/15 text-red-600 dark:text-red-400'
+  Failed: 'bg-red-500/15 text-red-600 dark:text-red-400',
+  Completed: 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
 }
 const STACK_STYLE: Record<string, string> = {
   'Next.js': 'bg-zinc-900 text-white dark:bg-white dark:text-black', Vite: 'bg-violet-500/15 text-violet-600 dark:text-violet-300',
@@ -82,6 +83,14 @@ export default function App() {
   }
   // Play opens the workspace so the live preview appears as soon as the server is up.
   const play = (p: ProjectView) => { openWorkspace(p.id); safe(() => api.play(p.id)) }
+  /** Open the project's terminal and start Claude Code with the failure as its first prompt. */
+  const fixWithClaude = (p: ProjectView) => {
+    // One line, no straight quotes: the prompt is passed inside single quotes in PowerShell, bash and zsh alike.
+    const prompt = `DevRunner could not start this project. Start command: ${p.command || '(none)'}. Folder: ${p.cwd || '.'}. Error: ${(p.error ?? '').slice(0, 1500)} Find the cause, fix it so the project starts, and tell me what you changed.`
+      .replace(/[\x00-\x1f]+/g, ' ').replaceAll("'", '’')
+    openWorkspace(p.id)
+    setTimeout(() => api.ptyWrite(p.id, `claude '${prompt}'\r`), 600)
+  }
   const remove = (p: ProjectView) => {
     if (!confirm(`Remove "${p.name}" from DevRunner?\n\nOnly the DevRunner record is removed. No files on disk are touched.`)) return
     closeSession(p.id)
@@ -209,8 +218,16 @@ export default function App() {
                     </td>
                     <td className="py-2 pr-3">
                       <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${STATUS_STYLE[p.status]}`} data-testid="status">● {p.status}</span>
+                      {p.status === 'Starting' && p.phase && <div className="mt-1 text-[11px] text-zinc-500" data-testid="phase">{p.phase}</div>}
                       {p.error && (
-                        <div className="mono mt-1 line-clamp-2 text-[11px] text-red-500" title={p.error}>{p.error.split('\n')[0]}</div>
+                        <div className={`mono mt-1 line-clamp-2 text-[11px] ${p.status === 'Failed' ? 'text-red-500' : 'text-zinc-500'}`} title={p.error}>{p.error.split('\n')[0]}</div>
+                      )}
+                      {p.status === 'Failed' && (
+                        <div className="mt-1 flex flex-wrap gap-1" data-testid="recovery">
+                          <button className={`${btn} text-[11px]`} onClick={() => { openWorkspace(p.id); safe(() => api.retry(p.id)) }}>Auto-Detect &amp; Retry</button>
+                          <button className={`${btn} text-[11px]`} onClick={() => safe(async () => { if (await api.pickFile(p.id)) openWorkspace(p.id) })}>Pick Script/File</button>
+                          <button className={`${btn} text-[11px]`} onClick={() => fixWithClaude(p)}>Fix with Claude Code</button>
+                        </div>
                       )}
                     </td>
                     <td className="relative py-2 text-right">

@@ -22,7 +22,7 @@
     "appId": "com.devrunner.app",
     "productName": "DevRunner",
     "files": ["out/**", "package.json"],
-    "asarUnpack": ["node_modules/node-pty/**"],
+    "asarUnpack": ["node_modules/node-pty/**", "out/main/static-server.js"],
     "npmRebuild": false,
     "win": { "target": ["nsis", "portable"] },
     "mac": { "target": ["dmg", "zip"], "category": "public.app-category.developer-tools" },

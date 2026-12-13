@@ -1,8 +1,9 @@
 // Play/Pause process engine: one managed child process tree per project.
 import { spawn, execFile, execFileSync, type ChildProcess } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { isListening, isPortFree } from './ports'
+import { STATIC_CMD } from './detect'
 import type { Project, Runtime } from '../shared/types'
 
 interface Run { child?: ChildProcess; runtime: Runtime; log: string[]; logSize: number; pending: string; logPort?: number; lastOutput: number; cwd?: string; compose?: boolean; logHost?: string }
@@ -86,12 +87,44 @@ export function markStarting(id: string, note?: string) {
   onChange(id)
 }
 
-/** `prep` (e.g. "npm install") runs first in the same shell, so Play works on a fresh clone. */
 /** Killing `docker compose up` leaves the containers running, so stop them explicitly. */
 const composeStop = (r: Run) =>
   new Promise<void>((res) => (r.compose ? execFile('docker', ['compose', 'stop'], { cwd: r.cwd, timeout: 60_000, windowsHide: true }, () => res()) : res()))
 
-/** `fixedPort`: where the app really listens when DevRunner cannot choose (e.g. a port published in compose). */
+const COMPILING = /compil|bundl|building|transpil/i
+const setPhase = (id: string, r: Run, phase: string) => { if (r.runtime.phase !== phase) set(id, r, { phase }) }
+const current = (id: string, r: Run) => runs.get(id) === r && r.runtime.status === 'Starting'
+
+/** Spawn one process tree whose output goes to the project log. `file` null: `cmd` runs in a shell. */
+function launch(id: string, r: Run, cmd: string, args: string[] | null, cwd: string, env: NodeJS.ProcessEnv): ChildProcess {
+  append(r, `> ${args ? 'built-in static server' : cmd}\n`)
+  const child = args
+    ? spawn(cmd, args, { cwd, windowsHide: true, detached: !isWin, env })
+    : spawn(cmd, { cwd, shell: true, windowsHide: true, detached: !isWin, env })
+  r.child = child
+  const onData = (b: Buffer) => {
+    const text = b.toString()
+    append(r, text)
+    const clean = text.replace(ANSI, '')
+    const m = clean.match(LOCAL_URL)
+    if (m) { r.logHost = m[1]; r.logPort = Number(m[2]) }
+    if (current(id, r) && r.runtime.phase === 'Waiting for port…' && COMPILING.test(clean)) setPhase(id, r, 'Compiling…')
+  }
+  child.stdout!.on('data', onData)
+  child.stderr!.on('data', onData)
+  child.on('error', (e) => append(r, `\n${e.message}\n`))
+  return child
+}
+
+const exitCode = (c: ChildProcess) => new Promise<number | null>((res) => (alive(c) ? c.once('exit', (code) => res(code)) : res(c.exitCode)))
+
+/** The built-in static file server ships next to the main bundle (unpacked from asar so a plain Node can load it). */
+const staticServer = () => join(__dirname, 'static-server.js').replace(`app.asar${sep}`, `app.asar.unpacked${sep}`)
+
+/**
+ * `prep` (e.g. "npm install") runs first as its own step, so Play works on a fresh clone.
+ * `fixedPort`: where the app really listens when DevRunner cannot choose (e.g. a port published in compose).
+ */
 export function start(p: Project, port: number, prep?: string, fixedPort?: number): void {
   const prev = runs.get(p.id)
   const r = newRun()
@@ -100,58 +133,63 @@ export function start(p: Project, port: number, prep?: string, fixedPort?: numbe
   const cwd = join(p.path, p.cwd || '')
   if (!existsSync(cwd) || !statSync(cwd).isDirectory()) return set(p.id, r, { status: 'Failed', error: `Folder not found: ${cwd}` })
   if (!p.command.trim()) return set(p.id, r, { status: 'Failed', error: 'No start command. Set one in Edit Run Config.' })
-  onChange(p.id)
-
   r.cwd = cwd
-  r.compose = /^docker(-compose| compose)\b/.test(p.command.trim())
-  const command = `${prep ? `${prep} && ` : ''}${p.command}`.replaceAll('{PORT}', String(port))
-  append(r, `> ${command}\n`)
-  const child = spawn(command, {
-    cwd, shell: true, windowsHide: true, detached: !isWin,
-    env: { ...process.env, ...p.env, PORT: String(port), BROWSER: 'none' }
-  })
-  r.child = child
-  const onData = (b: Buffer) => {
-    const text = b.toString()
-    append(r, text)
-    const m = text.replace(ANSI, '').match(LOCAL_URL)
-    if (m) { r.logHost = m[1]; r.logPort = Number(m[2]) }
-  }
-  child.stdout!.on('data', onData)
-  child.stderr!.on('data', onData)
-  child.on('error', (e) => append(r, `\n${e.message}\n`))
-  child.on('exit', (code) => {
+  void run(p, r, cwd, port, prep, fixedPort)
+}
+
+async function run(p: Project, r: Run, cwd: string, port: number, prep?: string, fixedPort?: number) {
+  const env = { ...process.env, ...p.env, PORT: String(port), BROWSER: 'none' }
+  const fail = (lead: string) => {
     const tail = lastLines(r)
+    const hint = HINTS.find(([re]) => re.test(tail))?.[1]
+    set(p.id, r, { status: 'Failed', url: undefined, phase: undefined, error: `${hint ?? lead}\n${tail}` })
+  }
+
+  if (prep) {
+    setPhase(p.id, r, 'Installing deps…')
+    const code = await exitCode(launch(p.id, r, prep, null, cwd, env))
+    append(r, `\n[install exited with code ${code}]\n`)
+    if (!current(p.id, r)) return // paused meanwhile
+    if (code !== 0) return fail(`Installing dependencies failed (exit code ${code}). See the log below.`)
+  }
+
+  const command = p.command.trim()
+  r.compose = /^docker(-compose| compose)\b/.test(command)
+  setPhase(p.id, r, 'Waiting for port…')
+  const child = command.startsWith(`${STATIC_CMD} `) || command === STATIC_CMD
+    ? launch(p.id, r, process.execPath, [staticServer(), String(port), resolve(cwd, command.slice(STATIC_CMD.length).trim().replace(/^["']|["']$/g, '') || '.')], cwd, { ...env, ELECTRON_RUN_AS_NODE: '1' })
+    : launch(p.id, r, command.replaceAll('{PORT}', String(port)), null, cwd, env)
+  child.on('exit', async (code) => {
     append(r, `\n[process exited with code ${code}]\n`)
     if (runs.get(p.id) !== r || r.runtime.status === 'Stopping') return // stop() finishes the transition
-    const hint = HINTS.find(([re]) => re.test(tail))?.[1]
-    set(p.id, r, { status: 'Failed', url: undefined, error: `${hint ?? `Stopped unexpectedly (exit code ${code}). See the log below.`}\n${tail}` })
+    // A CLI that finishes cleanly is done, not broken (unless it left a server behind, e.g. a daemonizing launcher).
+    if (code === 0 && r.runtime.status === 'Starting' && !(await isListening(r.logPort ?? fixedPort ?? port)))
+      return set(p.id, r, { status: 'Completed', url: undefined, phase: undefined, error: 'Completed (CLI exit 0)' })
+    if (code === 0 && r.runtime.status === 'Starting') return // the probe reports Running
+    fail(`Stopped unexpectedly (exit code ${code}). See the log below.`)
   })
 
   // Readiness: the port printed in the logs (true port) or the assigned one must accept TCP connections.
   const t0 = Date.now()
-  const probe = async () => {
-    while (r.runtime.status === 'Starting' && runs.get(p.id) === r) {
-      const target = r.logPort ?? fixedPort ?? port
-      if (await isListening(target)) {
-        // Some apps only accept the host they bind to (Host-header checks), so reuse the host they printed.
-        const host = r.logHost === '127.0.0.1' || r.logHost === 'localhost' ? r.logHost : r.compose ? '127.0.0.1' : 'localhost'
-        if (r.runtime.status === 'Starting') set(p.id, r, { status: 'Running', url: `http://${host}:${target}`, error: undefined })
-        return
-      }
-      const silent = Date.now() - r.lastOutput > SILENCE_TIMEOUT_MS
-      if (silent || Date.now() - t0 > MAX_START_MS) {
-        set(p.id, r, { status: 'Stopping' })
-        await killTree(child)
-        await composeStop(r)
-        const why = silent ? `No output for ${SILENCE_TIMEOUT_MS / 1000}s and nothing answering on localhost:${target}.` : `Still not answering on localhost:${target} after ${MAX_START_MS / 60_000} minutes.`
-        set(p.id, r, { status: 'Failed', error: `${why} If this is not a web app, there is nothing to preview.\n${lastLines(r)}` })
-        return
-      }
-      await sleep(500)
+  while (current(p.id, r)) {
+    const target = r.logPort ?? fixedPort ?? port
+    if (await isListening(target)) {
+      // Some apps only accept the host they bind to (Host-header checks), so reuse the host they printed.
+      const host = r.logHost === '127.0.0.1' || r.logHost === 'localhost' ? r.logHost : r.compose ? '127.0.0.1' : 'localhost'
+      if (r.runtime.status === 'Starting') set(p.id, r, { status: 'Running', url: `http://${host}:${target}`, error: undefined, phase: undefined })
+      return
     }
+    const silent = Date.now() - r.lastOutput > SILENCE_TIMEOUT_MS
+    if (silent || Date.now() - t0 > MAX_START_MS) {
+      set(p.id, r, { status: 'Stopping' })
+      await killTree(r.child!)
+      await composeStop(r)
+      const why = silent ? `No output for ${SILENCE_TIMEOUT_MS / 1000}s and nothing answering on localhost:${target}.` : `Still not answering on localhost:${target} after ${MAX_START_MS / 60_000} minutes.`
+      set(p.id, r, { status: 'Failed', phase: undefined, error: `${why} If this is not a web app, there is nothing to preview.\n${lastLines(r)}` })
+      return
+    }
+    await sleep(500)
   }
-  void probe()
 }
 
 export async function stop(id: string): Promise<void> {
@@ -171,7 +209,7 @@ export async function stop(id: string): Promise<void> {
     released = false
     for (let i = 0; i < 20 && !released; i++) { released = await isPortFree(port); if (!released) await sleep(250) }
   }
-  set(id, r, { status: 'Paused', url: undefined, error: released ? undefined : `Stopped, but port ${port} is still held by a leftover process.` })
+  set(id, r, { status: 'Paused', url: undefined, phase: undefined, error: released ? undefined : `Stopped, but port ${port} is still held by a leftover process.` })
 }
 
 /** On app quit: force-kill every managed tree synchronously so no dev server is left behind. */
