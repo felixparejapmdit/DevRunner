@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { detect, normalizeRemote } from '../../src/main/detect.ts'
+import { composePorts, detect, normalizeRemote } from '../../src/main/detect.ts'
 
 function project(files: Record<string, string>) {
   const dir = mkdtempSync(join(tmpdir(), 'devrunner-detect-'))
@@ -38,8 +38,14 @@ test('Next.js with npm uses -- separator', async () => {
 })
 
 test('Python, PHP, Rust, Docker stacks', async () => {
-  assert.equal((await detect(project({ 'requirements.txt': 'fastapi\nuvicorn', 'main.py': '' }))).command, 'uvicorn main:app --reload --port {PORT}')
-  assert.equal((await detect(project({ 'pyproject.toml': 'dependencies=["streamlit"]', 'uv.lock': '', 'app.py': '' }))).command, 'uv run streamlit run app.py --server.port {PORT}')
+  // No venv yet: run with the project's .venv python; the install step creates it (never the system Python).
+  const fastapi = await detect(project({ 'requirements.txt': 'fastapi\nuvicorn', 'main.py': '' }))
+  assert.match(fastapi.command, /^\.venv[\\/](Scripts|bin)[\\/]python -m uvicorn main:app --reload --port \{PORT\}$/)
+  assert.match(fastapi.installHint!, /^python3? -m venv \.venv && \.venv[\\/](Scripts|bin)[\\/]python -m pip install -r requirements\.txt$/)
+  const withVenv = await detect(project({ 'requirements.txt': 'flask', 'venv/pyvenv.cfg': '', 'app.py': '' }))
+  assert.match(withVenv.command, /^venv[\\/](Scripts|bin)[\\/]python -m flask --app app run --port \{PORT\}$/)
+  assert.equal(withVenv.installHint, undefined)
+  assert.equal((await detect(project({ 'pyproject.toml': 'dependencies=["streamlit"]', 'uv.lock': '', 'app.py': '' }))).command, 'uv run python -m streamlit run app.py --server.port {PORT}')
   assert.equal((await detect(project({ 'manage.py': '' }))).stack, 'Django')
   assert.equal((await detect(project({ artisan: '', 'composer.json': '{}' }))).command, 'php artisan serve --port={PORT}')
   assert.equal((await detect(project({ 'index.php': '' }))).command, 'php -S localhost:{PORT}')
@@ -59,6 +65,21 @@ test('real-world layouts: Laravel with Vite assets, test-only package.json, stat
   const lib = await detect(project({ 'package.json': testOnly }))
   assert.equal(lib.stack, 'Node') // nothing better found: keep scripts for the run-config drawer
   assert.deepEqual(lib.scripts, ['test:e2e'])
+})
+
+test('Cargo workspace runs the server crate, not plain cargo run', async () => {
+  const d = await detect(project({
+    'Cargo.toml': '[workspace]\nmembers = ["crates/core", "crates/app-server", "crates/cli"]\ndefault-members = ["crates/core"]',
+    'crates/core/Cargo.toml': '[package]\nname = "core"', 'crates/core/src/lib.rs': '',
+    'crates/app-server/Cargo.toml': '[package]\nname = "app-server"', 'crates/app-server/src/main.rs': '',
+    'crates/cli/Cargo.toml': '[package]\nname = "cli"', 'crates/cli/src/main.rs': ''
+  }))
+  assert.equal(d.command, 'cargo run -p app-server')
+  assert.equal((await detect(project({ 'Cargo.toml': '[package]\nname = "solo"', 'src/main.rs': '' }))).command, 'cargo run')
+})
+
+test('composePorts reads published host ports in every compose form', () => {
+  assert.deepEqual(composePorts('ports:\n  - "127.0.0.1:8877:8766"\n  - 3000:3000/tcp\n  - \'9000:90\'\n  - "${PORT}:80"'), [8877, 3000, 9000])
 })
 
 test('normalizeRemote', () => {

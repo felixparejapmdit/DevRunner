@@ -83,10 +83,9 @@ function PreviewPane({ project, hidden, onPlay }: { project: ProjectView; hidden
 
   // Point the preview at the project's real running URL whenever it (or the selected project) changes.
   useEffect(() => {
-    if (!url) return
-    setInput(url)
-    void api.previewLoad(url)
-  }, [url, project.id])
+    setInput(url ?? `http://localhost:${project.port}`) // never show another project's address
+    if (url) void api.previewLoad(url)
+  }, [url, project.id, project.port])
 
   // Keep the native view glued to this pane's rectangle.
   useEffect(() => {

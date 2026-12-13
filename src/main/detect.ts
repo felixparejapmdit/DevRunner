@@ -21,6 +21,12 @@ export function findPorts(...texts: string[]): number[] {
   return [...out]
 }
 
+/** Host ports published in a compose file: "8080:80", "127.0.0.1:8877:8766", 3000:3000/tcp. ${PORT} mappings are skipped (DevRunner injects those). */
+export function composePorts(compose: string): number[] {
+  const re = /^\s*-\s*["']?(?:[\d.]+:)?(\d{2,5}):\d{2,5}(?:\/\w+)?["']?\s*$/gm
+  return [...new Set([...compose.matchAll(re)].map((m) => Number(m[1])).filter((n) => n >= 1024 && n <= 65535))]
+}
+
 export async function detect(dir: string): Promise<Detected> {
   const f = (name: string) => join(dir, name)
   const [pkgRaw, gitCfg, envRaw, viteCfg, compose, pyproject, reqs, hasArtisan, hasManage, hasCargo, hasComposer, hasIndexPhp, hasIndexHtml] =
@@ -83,20 +89,37 @@ export async function detect(dir: string): Promise<Detected> {
   if (hasManage || py.trim()) {
     const pm = (await exists(f('uv.lock'))) ? 'uv' : (await exists(f('poetry.lock'))) ? 'poetry' : 'python'
     const pre = pm === 'python' ? '' : `${pm} run `
-    const python = pre ? 'python' : sysPython // uv/poetry provide `python` inside their venv
-    const hasVenv = (await exists(f('.venv'))) || (await exists(f('venv')))
-    const installHint = hasVenv ? undefined : pm === 'uv' ? 'uv sync' : pm === 'poetry' ? 'poetry install' : reqs ? `${python} -m pip install -r requirements.txt` : undefined
+    // Run inside the project's own venv; when one is needed but missing, the install step creates .venv
+    // (never installs into the system Python). uv/poetry manage their own venv.
+    const venvDir = (await exists(f('.venv'))) ? '.venv' : (await exists(f('venv'))) ? 'venv' : ''
+    const venvPy = (d: string) => (process.platform === 'win32' ? `${d}\\Scripts\\python` : `${d}/bin/python`)
+    const python = pre ? 'python' : venvDir ? venvPy(venvDir) : reqs ? venvPy('.venv') : sysPython
+    const installHint = venvDir ? undefined : pm === 'uv' ? 'uv sync' : pm === 'poetry' ? 'poetry install'
+      : reqs ? `${sysPython} -m venv .venv && ${venvPy('.venv')} -m pip install -r requirements.txt` : undefined
     const entry = (await exists(f('main.py'))) ? 'main' : (await exists(f('app.py'))) ? 'app' : 'main'
-    const [stack, command] = hasManage ? ['Django', `${pre}${python} manage.py runserver {PORT}`]
-      : py.includes('streamlit') ? ['Streamlit', `${pre}streamlit run ${(await exists(f('streamlit_app.py'))) ? 'streamlit_app' : entry}.py --server.port {PORT}`]
-      : py.includes('fastapi') ? ['FastAPI', `${pre}uvicorn ${entry}:app --reload --port {PORT}`]
-      : py.includes('flask') ? ['Flask', `${pre}flask --app ${entry} run --port {PORT}`]
-      : ['Python', `${pre}${python} ${entry}.py`]
+    const py$ = `${pre}${python}`
+    const [stack, command] = hasManage ? ['Django', `${py$} manage.py runserver {PORT}`]
+      : py.includes('streamlit') ? ['Streamlit', `${py$} -m streamlit run ${(await exists(f('streamlit_app.py'))) ? 'streamlit_app' : entry}.py --server.port {PORT}`]
+      : py.includes('fastapi') ? ['FastAPI', `${py$} -m uvicorn ${entry}:app --reload --port {PORT}`]
+      : py.includes('flask') ? ['Flask', `${py$} -m flask --app ${entry} run --port {PORT}`]
+      : ['Python', `${py$} ${entry}.py`]
     return { ...base, stack, packageManager: pm, command, installHint, ports: findPorts(envPort) }
   }
 
-  if (hasCargo) return { ...base, stack: 'Rust', packageManager: 'cargo', command: 'cargo run', ports: findPorts(envPort) }
-  if (compose.trim()) return { ...base, stack: 'Docker', packageManager: 'docker', command: 'docker compose up', ports: findPorts(compose, envPort) }
+  if (hasCargo) {
+    // In a workspace with several programs plain `cargo run` refuses to guess, so pick the server crate.
+    const cargoToml = await read(f('Cargo.toml'))
+    const members = [...(cargoToml.match(/^\s*members\s*=\s*\[([^\]]*)\]/m)?.[1] ?? '').matchAll(/"([^"]+)"/g)].map((m) => m[1])
+    const bins: string[] = []
+    for (const m of members) {
+      if (!(await exists(join(dir, m, 'src', 'main.rs')))) continue
+      const name = (await read(join(dir, m, 'Cargo.toml'))).match(/^\s*name\s*=\s*"([^"]+)"/m)?.[1]
+      if (name) bins.push(name)
+    }
+    const bin = bins.find((b) => /server|backend|api|web/i.test(b)) ?? bins[0]
+    return { ...base, stack: 'Rust', packageManager: 'cargo', command: bin ? `cargo run -p ${bin}` : 'cargo run', ports: findPorts(envPort) }
+  }
+  if (compose.trim()) return { ...base, stack: 'Docker', packageManager: 'docker', command: 'docker compose up', ports: composePorts(compose) }
   if (hasComposer || hasIndexPhp) return { ...base, stack: 'PHP', packageManager: 'php', command: 'php -S localhost:{PORT}', ports: findPorts(envPort) }
   if (hasIndexHtml) return { ...base, stack: 'Static', packageManager: '', command: `${sysPython} -m http.server {PORT}`, ports: [] }
   return node ?? { ...base, stack: 'Unknown', packageManager: '', command: '', ports: [] }

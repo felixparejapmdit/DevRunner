@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { isListening, isPortFree } from './ports'
 import type { Project, Runtime } from '../shared/types'
 
-interface Run { child?: ChildProcess; runtime: Runtime; log: string[]; logSize: number; pending: string; logPort?: number }
+interface Run { child?: ChildProcess; runtime: Runtime; log: string[]; logSize: number; pending: string; logPort?: number; lastOutput: number; cwd?: string; compose?: boolean }
 
 const runs = new Map<string, Run>()
 let onChange: (id: string) => void = () => {}
@@ -13,7 +13,9 @@ let onLog: (id: string, chunk: string) => void = () => {}
 
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
 const LOCAL_URL = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{2,5})/
-const START_TIMEOUT_MS = 120_000
+// Installs and first compiles can take long; give up only after this long without any output (or the hard cap).
+const SILENCE_TIMEOUT_MS = 120_000
+const MAX_START_MS = 30 * 60_000
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 export function initRunner(hooks: { onChange: (id: string) => void; onLog: (id: string, chunk: string) => void }) {
@@ -36,11 +38,21 @@ function set(id: string, r: Run, patch: Partial<Runtime>) {
 }
 
 function append(r: Run, text: string) {
+  r.lastOutput = Date.now()
   r.log.push(text)
   r.logSize += text.length
   while (r.logSize > 500_000 && r.log.length > 1) r.logSize -= r.log.shift()!.length
   r.pending += text
 }
+
+// Plain-language first line for common failures; the raw log lines follow it.
+const HINTS: [RegExp, string][] = [
+  [/dockerDesktopLinuxEngine|docker_engine|Cannot connect to the Docker daemon|docker daemon is not running/i, 'Docker is not running and could not be started automatically. Start Docker (Docker Desktop, or "sudo systemctl start docker" on Linux), then press Play.'],
+  [/could not determine which binary to run/i, 'This Cargo workspace has several programs. Set "cargo run -p <package>" in Edit Run Config.'],
+  [/is not recognized as an internal or external command|command not found|: not found/i, 'A required tool is not installed or not on PATH. Check the start command in Edit Run Config.'],
+  [/Cannot find module|MODULE_NOT_FOUND|ModuleNotFoundError|No module named/i, 'Dependencies are missing. Run the install command in the terminal, then press Play.'],
+  [/EADDRINUSE|address already in use|Only one usage of each socket address/i, 'The port is already in use by another program.']
+]
 
 const lastLines = (r: Run) =>
   r.log.join('').replace(ANSI, '').split(/\r?\n/).filter((l) => l.trim()).slice(-8).join('\n')
@@ -64,15 +76,35 @@ const killTree = (child: ChildProcess) =>
     resolve()
   })
 
-export function start(p: Project, port: number): void {
-  const r: Run = { runtime: { status: 'Starting' }, log: [], logSize: 0, pending: '' }
+const newRun = (): Run => ({ runtime: { status: 'Starting' }, log: [], logSize: 0, pending: '', lastOutput: Date.now() })
+
+/** Show Starting while Play prepares (fresh detection, Docker startup); Pause during this cancels it. */
+export function markStarting(id: string, note?: string) {
+  const r = newRun()
+  if (note) append(r, `${note}\n`)
+  runs.set(id, r)
+  onChange(id)
+}
+
+/** `prep` (e.g. "npm install") runs first in the same shell, so Play works on a fresh clone. */
+/** Killing `docker compose up` leaves the containers running, so stop them explicitly. */
+const composeStop = (r: Run) =>
+  new Promise<void>((res) => (r.compose ? execFile('docker', ['compose', 'stop'], { cwd: r.cwd, timeout: 60_000, windowsHide: true }, () => res()) : res()))
+
+/** `fixedPort`: where the app really listens when DevRunner cannot choose (e.g. a port published in compose). */
+export function start(p: Project, port: number, prep?: string, fixedPort?: number): void {
+  const prev = runs.get(p.id)
+  const r = newRun()
+  if (prev && !prev.child) for (const chunk of prev.log) append(r, chunk) // keep notes from the preparing phase
   runs.set(p.id, r)
   const cwd = join(p.path, p.cwd || '')
   if (!existsSync(cwd) || !statSync(cwd).isDirectory()) return set(p.id, r, { status: 'Failed', error: `Folder not found: ${cwd}` })
   if (!p.command.trim()) return set(p.id, r, { status: 'Failed', error: 'No start command. Set one in Edit Run Config.' })
   onChange(p.id)
 
-  const command = p.command.replaceAll('{PORT}', String(port))
+  r.cwd = cwd
+  r.compose = /^docker(-compose| compose)\b/.test(p.command.trim())
+  const command = `${prep ? `${prep} && ` : ''}${p.command}`.replaceAll('{PORT}', String(port))
   append(r, `> ${command}\n`)
   const child = spawn(command, {
     cwd, shell: true, windowsHide: true, detached: !isWin,
@@ -89,24 +121,29 @@ export function start(p: Project, port: number): void {
   child.stderr!.on('data', onData)
   child.on('error', (e) => append(r, `\n${e.message}\n`))
   child.on('exit', (code) => {
+    const tail = lastLines(r)
     append(r, `\n[process exited with code ${code}]\n`)
     if (runs.get(p.id) !== r || r.runtime.status === 'Stopping') return // stop() finishes the transition
-    set(p.id, r, { status: 'Failed', url: undefined, error: lastLines(r) || `Process exited with code ${code}` })
+    const hint = HINTS.find(([re]) => re.test(tail))?.[1]
+    set(p.id, r, { status: 'Failed', url: undefined, error: `${hint ?? `Stopped unexpectedly (exit code ${code}). See the log below.`}\n${tail}` })
   })
 
   // Readiness: the port printed in the logs (true port) or the assigned one must accept TCP connections.
   const t0 = Date.now()
   const probe = async () => {
     while (r.runtime.status === 'Starting' && runs.get(p.id) === r) {
-      const target = r.logPort ?? port
+      const target = r.logPort ?? fixedPort ?? port
       if (await isListening(target)) {
         if (r.runtime.status === 'Starting') set(p.id, r, { status: 'Running', url: `http://localhost:${target}`, error: undefined })
         return
       }
-      if (Date.now() - t0 > START_TIMEOUT_MS) {
+      const silent = Date.now() - r.lastOutput > SILENCE_TIMEOUT_MS
+      if (silent || Date.now() - t0 > MAX_START_MS) {
         set(p.id, r, { status: 'Stopping' })
         await killTree(child)
-        set(p.id, r, { status: 'Failed', error: `Timed out after ${START_TIMEOUT_MS / 1000}s waiting for localhost:${target}\n${lastLines(r)}` })
+        await composeStop(r)
+        const why = silent ? `No output for ${SILENCE_TIMEOUT_MS / 1000}s and nothing answering on localhost:${target}.` : `Still not answering on localhost:${target} after ${MAX_START_MS / 60_000} minutes.`
+        set(p.id, r, { status: 'Failed', error: `${why} If this is not a web app, there is nothing to preview.\n${lastLines(r)}` })
         return
       }
       await sleep(500)
@@ -125,6 +162,7 @@ export async function stop(id: string): Promise<void> {
   const exited = new Promise<void>((res) => (alive(child) ? child.once('exit', () => res()) : res()))
   await killTree(child)
   await Promise.race([exited, sleep(5000)])
+  await composeStop(r)
   // Verify the port was released before reporting Paused.
   let released = true
   if (port) {
@@ -137,6 +175,7 @@ export async function stop(id: string): Promise<void> {
 /** On app quit: force-kill every managed tree synchronously so no dev server is left behind. */
 export function stopAllSync() {
   for (const r of runs.values()) {
+    if (r.compose && r.cwd) try { execFileSync('docker', ['compose', 'stop'], { cwd: r.cwd, stdio: 'ignore', timeout: 30_000 }) } catch { /* engine gone */ }
     if (!alive(r.child) || !r.child!.pid) continue
     try {
       if (isWin) execFileSync('taskkill', ['/PID', String(r.child!.pid), '/T', '/F'], { stdio: 'ignore' })

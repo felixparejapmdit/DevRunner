@@ -1,11 +1,12 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { basename, join, relative, resolve, isAbsolute } from 'node:path'
 import { detect } from './detect'
 import { allocatePort, isPortFree } from './ports'
-import { activePorts, getLog, getRuntime, initRunner, isActive, start, stop, stopAllSync } from './runner'
+import { activePorts, getLog, getRuntime, initRunner, isActive, markStarting, start, stop, stopAllSync } from './runner'
 import { killAllPty, killPty, openPty, resizePty, writePty } from './pty'
 import { createPreview } from './preview'
 import { loadProjects, saveProjects } from './store'
@@ -71,18 +72,58 @@ function addPaths(paths: string[]) {
   })
 }
 
+/** Re-read the folder; adopt the new detected command unless the user customized it. */
+async function redetect(p: Project) {
+  if (!existsSync(p.path)) return
+  const d = await detect(p.path).catch(() => null)
+  if (!d) return
+  if (p.command === p.detected.command) p.command = d.command
+  p.detected = d
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+const dockerUp = () => new Promise<boolean>((res) => execFile('docker', ['info'], { timeout: 15_000, windowsHide: true }, (err) => res(!err)))
+
+/** Make sure the Docker engine answers, launching Docker Desktop (Windows/macOS) when it is not running. */
+async function ensureDocker(name: string): Promise<boolean> {
+  if (await dockerUp()) return true
+  const win = process.platform === 'win32'
+  // Docker Desktop installs machine-wide (Program Files) or per user (LocalAppData\Programs).
+  const exe = win
+    ? [join(process.env.ProgramFiles || 'C:\\Program Files', 'Docker', 'Docker', 'Docker Desktop.exe'),
+       join(process.env.LOCALAPPDATA || '', 'Programs', 'DockerDesktop', 'Docker Desktop.exe')].find((f) => existsSync(f))
+    : 'open'
+  if (process.platform === 'linux' || !exe) return false // Linux: daemon needs root; the failure hint explains
+  send('notice', `${name}: starting Docker Desktop…`)
+  spawn(exe, win ? [] : ['-a', 'Docker'], { detached: true, stdio: 'ignore', windowsHide: true }).unref()
+  for (let i = 0; i < 60; i++) { await sleep(3000); if (await dockerUp()) return true }
+  return false
+}
+
 async function play(id: string) {
   const p = find(id)
   if (isActive(id)) return
+  markStarting(id, 'Preparing…')
+  // Detect at Play time so the run matches the folder as it is now (deps installed or not, new scripts).
+  await redetect(p)
+  saveProjects(projects)
+  broadcast()
+  if (/^docker\b/.test(p.command)) await ensureDocker(p.name)
+  if (getRuntime(id).status !== 'Starting') return // paused while preparing
+  // Docker publishes a fixed host port from compose: use it (DevRunner can't move it) unless another project owns it.
+  const fixed = p.detected.stack === 'Docker' ? p.detected.ports[0] : undefined
+  if (fixed && fixed !== p.port && !takenPorts(p.id).has(fixed)) { p.port = fixed; saveProjects(projects); broadcast() }
   // If something outside DevRunner grabbed this port, move to the next unique free port (never kill the other process).
-  await serial(async () => {
+  if (!fixed) await serial(async () => {
     if (await isPortFree(p.port)) return
     const old = p.port
     p.port = await allocatePort(takenPorts(p.id))
     saveProjects(projects)
     send('notice', `${p.name}: port ${old} is in use by another program. Switched to ${p.port}.`)
   })
-  start(p, p.port)
+  const prep = p.detected.installHint
+  if (prep) send('notice', `${p.name}: installing dependencies first (${prep}). This can take a few minutes.`)
+  start(p, p.port, prep, fixed)
 }
 
 function update(id: string, patch: { command?: unknown; cwd?: unknown; port?: unknown; env?: unknown }) {
@@ -145,7 +186,17 @@ function createWindow() {
 
 app.whenReady().then(() => {
   projects = loadProjects()
-  initRunner({ onChange: broadcast, onLog: (id, chunk) => send('logs', id, chunk) })
+  initRunner({
+    onChange: (id) => {
+      broadcast()
+      // Once a run that installed dependencies is up, refresh detection so the "missing" warning clears.
+      const p = projects.find((x) => x.id === id)
+      if (p?.detected.installHint && getRuntime(id).status === 'Running') void redetect(p).then(persist)
+    },
+    onLog: (id, chunk) => send('logs', id, chunk)
+  })
+  // Projects registered by an older version pick up improved detection automatically.
+  void Promise.all(projects.map(redetect)).then(persist)
 
   ipcMain.handle('projects:list', () => views())
   ipcMain.handle('projects:pick', async () => {

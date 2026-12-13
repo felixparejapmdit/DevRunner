@@ -210,7 +210,7 @@ export default function App() {
                     <td className="py-2 pr-3">
                       <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${STATUS_STYLE[p.status]}`} data-testid="status">● {p.status}</span>
                       {p.error && (
-                        <div className="mono mt-1 line-clamp-2 text-[11px] text-red-500" title={p.error}>{p.error.split('\n').at(-1)}</div>
+                        <div className="mono mt-1 line-clamp-2 text-[11px] text-red-500" title={p.error}>{p.error.split('\n')[0]}</div>
                       )}
                     </td>
                     <td className="relative py-2 text-right">

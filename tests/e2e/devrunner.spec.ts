@@ -1,5 +1,5 @@
 import { test, expect, _electron as electron, type ElectronApplication, type Page } from '@playwright/test'
-import { cpSync, mkdtempSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import net from 'node:net'
@@ -89,6 +89,25 @@ test.describe.serial('DevRunner', () => {
     }
     await win.getByRole('button', { name: 'Pause beta' }).click()
     await expect(row('beta').getByTestId('status')).toHaveText(/Paused/, { timeout: 20_000 })
+  })
+
+  test('Play installs missing dependencies automatically, then runs the project', async () => {
+    const gamma = join(work, 'gamma')
+    mkdirSync(join(gamma, 'greet'), { recursive: true })
+    writeFileSync(join(gamma, 'package.json'), JSON.stringify({ name: 'gamma', scripts: { dev: 'node server.js' }, dependencies: { greet: 'file:greet' } }))
+    writeFileSync(join(gamma, 'greet/package.json'), JSON.stringify({ name: 'greet', version: '1.0.0', main: 'index.js' }))
+    writeFileSync(join(gamma, 'greet/index.js'), 'module.exports = (n) => `Hello from ${n} (deps installed)`')
+    writeFileSync(join(gamma, 'server.js'),
+      "const greet = require('greet'); require('node:http').createServer((q, s) => s.end(greet('gamma'))).listen(+process.env.PORT, () => console.log('Local: http://localhost:' + process.env.PORT))")
+    await win.evaluate((p) => window.api.addPaths([p]), gamma)
+    await expect(row('gamma')).toContainText('Dependencies missing')
+    await win.getByRole('button', { name: 'Play gamma' }).click()
+    await expect(row('gamma').getByTestId('status')).toHaveText(/Running/, { timeout: 120_000 })
+    const port = await portOf('gamma')
+    await expect.poll(() => previewText(`http://localhost:${port}`), { timeout: 15_000 }).toContain('Hello from gamma (deps installed)')
+    await expect(row('gamma')).not.toContainText('Dependencies missing') // re-detected after install
+    await win.getByRole('button', { name: 'Pause gamma' }).click()
+    await expect(row('gamma').getByTestId('status')).toHaveText(/Paused/, { timeout: 20_000 })
   })
 
   test('projects and ports persist across restarts', async () => {
