@@ -24,7 +24,15 @@ if (process.platform !== 'win32') {
   } catch { /* keep the inherited PATH */ }
 }
 
-const samePath = (a: string, b: string) => (process.platform === 'linux' ? a === b : a.toLowerCase() === b.toLowerCase())
+// If DevRunner itself was launched from an AI agent's terminal, don't pass "you are inside an agent" markers to the
+// dev servers and terminals the user starts: Next.js then stops with an agent-only upgrade notice, and `claude`
+// would think it is nested. Only session markers are removed; user config such as CLAUDE_CODE_USE_BEDROCK stays.
+for (const k of ['CLAUDECODE', 'CLAUDE_CODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID', 'CLAUDE_CODE_CHILD_SESSION',
+  'CLAUDE_CODE_SESSION_ATTENDED', 'CLAUDE_CODE_EXECPATH', 'CLAUDE_CODE_MESSAGING_SOCKET', 'CLAUDE_CODE_MESSAGING_TOKEN',
+  'CLAUDE_CODE_IS_COWORK', 'CLAUDE_PID', 'CLAUDE_AGENT_SDK_VERSION', 'AI_AGENT', 'CODEX_CI', 'CODEX_SANDBOX', 'CODEX_THREAD_ID',
+  'CURSOR_AGENT', 'CURSOR_TRACE_ID', 'GEMINI_CLI', 'ANTIGRAVITY_AGENT', 'AUGMENT_AGENT', 'OPENCODE_CLIENT']) delete process.env[k]
+
+const samePath =(a: string, b: string) => (process.platform === 'linux' ? a === b : a.toLowerCase() === b.toLowerCase())
 
 let win: BrowserWindow | null = null
 let projects: Project[] = []

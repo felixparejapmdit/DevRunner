@@ -16,7 +16,7 @@ cpSync(join(root, 'tests/fixtures/node-app'), beta, { recursive: true })
 let app: ElectronApplication
 let win: Page
 const launch = async () => {
-  app = await electron.launch({ args: ['.'], cwd: root, env: { ...process.env, DEVRUNNER_DATA_DIR: dataDir } })
+  app = await electron.launch({ args: ['.'], cwd: root, env: { ...process.env, DEVRUNNER_DATA_DIR: dataDir, CLAUDECODE: '1', AI_AGENT: 'test' } })
   win = await app.firstWindow()
 }
 const row = (name: string) => win.getByTestId(`row-${name}`)
@@ -60,10 +60,10 @@ test.describe.serial('DevRunner', () => {
       window.api.onPtyData((id, d) => { if (id === p.id) (window as unknown as { ptyOut: string }).ptyOut += d })
       await window.api.ptyOpen(p.id) // no-op if already open; rejects with the real error if the shell cannot start
       // node -e works the same in PowerShell, zsh and bash; the output 'DROK' differs from the typed text.
-      setTimeout(() => window.api.ptyWrite(p.id, `node -e "console.log('DR'+'OK', process.cwd())"\r`), 1500)
+      setTimeout(() => window.api.ptyWrite(p.id, `node -e "console.log('DR'+'OK', process.cwd(), process.env.CLAUDECODE || process.env.AI_AGENT || 'clean-env')"\r`), 1500)
     })
     const out = () => win.evaluate(() => (window as unknown as { ptyOut: string }).ptyOut)
-    await expect.poll(out, { timeout: 20_000 }).toMatch(/DROK .*alpha/)
+    await expect.poll(out, { timeout: 20_000 }).toMatch(/DROK .*alpha clean-env/) // agent markers from the launching shell are not inherited
   })
 
   test('Pause kills the process tree and frees the port', async () => {

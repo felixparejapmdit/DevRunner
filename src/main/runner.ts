@@ -5,14 +5,14 @@ import { join } from 'node:path'
 import { isListening, isPortFree } from './ports'
 import type { Project, Runtime } from '../shared/types'
 
-interface Run { child?: ChildProcess; runtime: Runtime; log: string[]; logSize: number; pending: string; logPort?: number; lastOutput: number; cwd?: string; compose?: boolean }
+interface Run { child?: ChildProcess; runtime: Runtime; log: string[]; logSize: number; pending: string; logPort?: number; lastOutput: number; cwd?: string; compose?: boolean; logHost?: string }
 
 const runs = new Map<string, Run>()
 let onChange: (id: string) => void = () => {}
 let onLog: (id: string, chunk: string) => void = () => {}
 
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
-const LOCAL_URL = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{2,5})/
+const LOCAL_URL = /https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d{2,5})/
 // Installs and first compiles can take long; give up only after this long without any output (or the hard cap).
 const SILENCE_TIMEOUT_MS = 120_000
 const MAX_START_MS = 30 * 60_000
@@ -115,7 +115,7 @@ export function start(p: Project, port: number, prep?: string, fixedPort?: numbe
     const text = b.toString()
     append(r, text)
     const m = text.replace(ANSI, '').match(LOCAL_URL)
-    if (m) r.logPort = Number(m[1])
+    if (m) { r.logHost = m[1]; r.logPort = Number(m[2]) }
   }
   child.stdout!.on('data', onData)
   child.stderr!.on('data', onData)
@@ -134,7 +134,9 @@ export function start(p: Project, port: number, prep?: string, fixedPort?: numbe
     while (r.runtime.status === 'Starting' && runs.get(p.id) === r) {
       const target = r.logPort ?? fixedPort ?? port
       if (await isListening(target)) {
-        if (r.runtime.status === 'Starting') set(p.id, r, { status: 'Running', url: `http://localhost:${target}`, error: undefined })
+        // Some apps only accept the host they bind to (Host-header checks), so reuse the host they printed.
+        const host = r.logHost === '127.0.0.1' || r.logHost === 'localhost' ? r.logHost : r.compose ? '127.0.0.1' : 'localhost'
+        if (r.runtime.status === 'Starting') set(p.id, r, { status: 'Running', url: `http://${host}:${target}`, error: undefined })
         return
       }
       const silent = Date.now() - r.lastOutput > SILENCE_TIMEOUT_MS
