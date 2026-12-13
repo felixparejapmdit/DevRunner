@@ -48,6 +48,19 @@ test('Python, PHP, Rust, Docker stacks', async () => {
   assert.equal((await detect(project({ 'README.md': '' }))).stack, 'Unknown')
 })
 
+test('real-world layouts: Laravel with Vite assets, test-only package.json, static sites', async () => {
+  const laravel = await detect(project({ artisan: '', 'package.json': JSON.stringify({ scripts: { dev: 'vite' }, devDependencies: { vite: '8' } }) }))
+  assert.equal(laravel.stack, 'Laravel')
+  const testOnly = JSON.stringify({ scripts: { 'test:e2e': 'playwright test' }, devDependencies: { '@playwright/test': '1' } })
+  assert.equal((await detect(project({ 'package.json': testOnly, 'compose.yaml': 'services: {}' }))).stack, 'Docker')
+  const staticSite = await detect(project({ 'package.json': testOnly, 'index.html': '<h1>hi</h1>' }))
+  assert.equal(staticSite.stack, 'Static')
+  assert.match(staticSite.command, /^python3? -m http\.server \{PORT\}$/)
+  const lib = await detect(project({ 'package.json': testOnly }))
+  assert.equal(lib.stack, 'Node') // nothing better found: keep scripts for the run-config drawer
+  assert.deepEqual(lib.scripts, ['test:e2e'])
+})
+
 test('normalizeRemote', () => {
   assert.equal(normalizeRemote('https://github.com/a/b.git'), 'https://github.com/a/b')
   assert.equal(normalizeRemote('git@gitlab.com:g/sub/r.git'), 'https://gitlab.com/g/sub/r')

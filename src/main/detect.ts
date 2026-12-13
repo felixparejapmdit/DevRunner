@@ -23,7 +23,7 @@ export function findPorts(...texts: string[]): number[] {
 
 export async function detect(dir: string): Promise<Detected> {
   const f = (name: string) => join(dir, name)
-  const [pkgRaw, gitCfg, envRaw, viteCfg, compose, pyproject, reqs, hasArtisan, hasManage, hasCargo, hasComposer, hasIndexPhp] =
+  const [pkgRaw, gitCfg, envRaw, viteCfg, compose, pyproject, reqs, hasArtisan, hasManage, hasCargo, hasComposer, hasIndexPhp, hasIndexHtml] =
     await Promise.all([
       read(f('package.json')),
       read(f('.git/config')),
@@ -36,14 +36,24 @@ export async function detect(dir: string): Promise<Detected> {
       exists(f('manage.py')),
       exists(f('Cargo.toml')),
       exists(f('composer.json')),
-      exists(f('index.php'))
+      exists(f('index.php')),
+      exists(f('index.html'))
     ])
 
   const remoteUrl = gitCfg.match(/\[remote "origin"\][^[]*?url\s*=\s*(\S+)/)?.[1]
   // Only the PORT line is read from .env; no other value leaves this function.
   const envPort = envRaw.match(/^\s*PORT\s*=\s*(\d+)/m)?.[0] ?? ''
   const base = { gitRemote: remoteUrl && normalizeRemote(remoteUrl), scripts: [] as string[] }
+  const sysPython = process.platform === 'win32' ? 'python' : 'python3' // macOS/Linux usually only have python3
 
+  // Laravel before package.json: its package.json only runs the asset bundler, not the app.
+  if (hasArtisan) {
+    return { ...base, stack: 'Laravel', packageManager: 'composer', command: 'php artisan serve --port={PORT}',
+      installHint: (await exists(f('vendor'))) ? undefined : 'composer install', ports: findPorts(envPort) }
+  }
+
+  // A package.json without a dev/start/serve script (e.g. only test tooling) does not decide the stack.
+  let node: Detected | undefined
   if (pkgRaw) {
     let pkg: { scripts?: Record<string, string>; dependencies?: Record<string, string>; devDependencies?: Record<string, string> } = {}
     try { pkg = JSON.parse(pkgRaw) } catch { /* malformed package.json: treat as empty */ }
@@ -61,24 +71,19 @@ export async function detect(dir: string): Promise<Detected> {
       : stack === 'Vite' ? `${run}${sep} --port {PORT} --strictPort`
       : run // the PORT env var is always set at launch
     const needsInstall = Object.keys(deps).length > 0 && !(await exists(f('node_modules')))
-    return {
+    node = {
       ...base, stack, packageManager: pm, scripts, command,
       installHint: needsInstall ? `${pm} install` : undefined,
       ports: findPorts(Object.values(pkg.scripts ?? {}).join('\n'), envPort, viteCfg)
     }
-  }
-
-  if (hasArtisan) {
-    return { ...base, stack: 'Laravel', packageManager: 'composer', command: 'php artisan serve --port={PORT}',
-      installHint: (await exists(f('vendor'))) ? undefined : 'composer install', ports: findPorts(envPort) }
+    if (command) return node
   }
 
   const py = (pyproject + '\n' + reqs).toLowerCase()
   if (hasManage || py.trim()) {
     const pm = (await exists(f('uv.lock'))) ? 'uv' : (await exists(f('poetry.lock'))) ? 'poetry' : 'python'
     const pre = pm === 'python' ? '' : `${pm} run `
-    // macOS/Linux usually only have python3 on PATH; uv/poetry provide `python` inside their venv.
-    const python = pre || process.platform === 'win32' ? 'python' : 'python3'
+    const python = pre ? 'python' : sysPython // uv/poetry provide `python` inside their venv
     const hasVenv = (await exists(f('.venv'))) || (await exists(f('venv')))
     const installHint = hasVenv ? undefined : pm === 'uv' ? 'uv sync' : pm === 'poetry' ? 'poetry install' : reqs ? `${python} -m pip install -r requirements.txt` : undefined
     const entry = (await exists(f('main.py'))) ? 'main' : (await exists(f('app.py'))) ? 'app' : 'main'
@@ -93,5 +98,6 @@ export async function detect(dir: string): Promise<Detected> {
   if (hasCargo) return { ...base, stack: 'Rust', packageManager: 'cargo', command: 'cargo run', ports: findPorts(envPort) }
   if (compose.trim()) return { ...base, stack: 'Docker', packageManager: 'docker', command: 'docker compose up', ports: findPorts(compose, envPort) }
   if (hasComposer || hasIndexPhp) return { ...base, stack: 'PHP', packageManager: 'php', command: 'php -S localhost:{PORT}', ports: findPorts(envPort) }
-  return { ...base, stack: 'Unknown', packageManager: '', command: '', ports: [] }
+  if (hasIndexHtml) return { ...base, stack: 'Static', packageManager: '', command: `${sysPython} -m http.server {PORT}`, ports: [] }
+  return node ?? { ...base, stack: 'Unknown', packageManager: '', command: '', ports: [] }
 }
