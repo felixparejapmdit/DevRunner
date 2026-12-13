@@ -77,14 +77,16 @@ export async function detect(dir: string): Promise<Detected> {
   if (hasManage || py.trim()) {
     const pm = (await exists(f('uv.lock'))) ? 'uv' : (await exists(f('poetry.lock'))) ? 'poetry' : 'python'
     const pre = pm === 'python' ? '' : `${pm} run `
+    // macOS/Linux usually only have python3 on PATH; uv/poetry provide `python` inside their venv.
+    const python = pre || process.platform === 'win32' ? 'python' : 'python3'
     const hasVenv = (await exists(f('.venv'))) || (await exists(f('venv')))
-    const installHint = hasVenv ? undefined : pm === 'uv' ? 'uv sync' : pm === 'poetry' ? 'poetry install' : reqs ? 'pip install -r requirements.txt' : undefined
+    const installHint = hasVenv ? undefined : pm === 'uv' ? 'uv sync' : pm === 'poetry' ? 'poetry install' : reqs ? `${python} -m pip install -r requirements.txt` : undefined
     const entry = (await exists(f('main.py'))) ? 'main' : (await exists(f('app.py'))) ? 'app' : 'main'
-    const [stack, command] = hasManage ? ['Django', `${pre}python manage.py runserver {PORT}`]
+    const [stack, command] = hasManage ? ['Django', `${pre}${python} manage.py runserver {PORT}`]
       : py.includes('streamlit') ? ['Streamlit', `${pre}streamlit run ${(await exists(f('streamlit_app.py'))) ? 'streamlit_app' : entry}.py --server.port {PORT}`]
       : py.includes('fastapi') ? ['FastAPI', `${pre}uvicorn ${entry}:app --reload --port {PORT}`]
       : py.includes('flask') ? ['Flask', `${pre}flask --app ${entry} run --port {PORT}`]
-      : ['Python', `${pre}python ${entry}.py`]
+      : ['Python', `${pre}${python} ${entry}.py`]
     return { ...base, stack, packageManager: pm, command, installHint, ports: findPorts(envPort) }
   }
 

@@ -21,6 +21,7 @@ const STACK_STYLE: Record<string, string> = {
 const stackStyle = (s: string) => STACK_STYLE[s] ?? (['Django', 'FastAPI', 'Flask', 'Streamlit', 'Python'].includes(s)
   ? 'bg-yellow-500/15 text-yellow-700 dark:text-yellow-300' : 'bg-zinc-500/15 text-zinc-500')
 
+const MOD = navigator.platform.startsWith('Mac') ? '⌘' : 'Ctrl+'
 const btn = 'inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs hover:bg-zinc-500/15 disabled:opacity-40 cursor-pointer disabled:cursor-default'
 
 export default function App() {
@@ -61,8 +62,8 @@ export default function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey && e.key.toLowerCase() === 'k') { e.preventDefault(); searchRef.current?.focus() }
-      if (e.ctrlKey && e.key.toLowerCase() === 'o') { e.preventDefault(); safe(() => api.pickFolders().then(report)) }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); searchRef.current?.focus() }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') { e.preventDefault(); safe(() => api.pickFolders().then(report)) }
       if (e.key === 'Escape') { setEditing(null); setLogsFor(null); setMenuFor(null) }
     }
     const onClick = () => setMenuFor(null)
@@ -125,7 +126,7 @@ export default function App() {
           <span><b className="mono text-zinc-900 dark:text-zinc-100">{running.length}</b> ports active</span>
         </div>
         <input
-          ref={searchRef} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search projects  (Ctrl+K)"
+          ref={searchRef} value={query} onChange={(e) => setQuery(e.target.value)} placeholder={`Search projects  (${MOD}K)`}
           className="ml-auto w-64 rounded-md border border-zinc-200 bg-transparent px-2.5 py-1.5 text-xs outline-none focus:border-emerald-500 dark:border-zinc-800"
         />
         <button className={btn} onClick={() => setDark(!dark)} title="Toggle theme">{dark ? '☀' : '☾'}</button>
@@ -155,7 +156,7 @@ export default function App() {
           <div className="grid h-full place-items-center text-center text-zinc-500">
             <div>
               <p className="text-base text-zinc-700 dark:text-zinc-300">No projects yet</p>
-              <p className="mt-1">Drop project folders here, or use <b>+ Add / Scan Folders</b> (Ctrl+O).</p>
+              <p className="mt-1">Drop project folders here, or use <b>+ Add / Scan Folders</b> ({MOD}O).</p>
             </div>
           </div>
         ) : (

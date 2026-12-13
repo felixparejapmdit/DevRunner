@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { stat } from 'node:fs/promises'
 import { basename, join, relative, resolve, isAbsolute } from 'node:path'
@@ -11,6 +12,18 @@ import { loadProjects, saveProjects } from './store'
 import type { Bounds, Project } from '../shared/types'
 
 if (process.env.DEVRUNNER_DATA_DIR) app.setPath('userData', process.env.DEVRUNNER_DATA_DIR) // isolated data for tests
+
+// Apps opened from Finder / a desktop launcher don't inherit the login shell's PATH (nvm, Homebrew, ~/.local/bin),
+// so npm, python or claude would be "not found". Ask the user's shell for its PATH once at startup.
+if (process.platform !== 'win32') {
+  try {
+    const out = execFileSync(process.env.SHELL || '/bin/sh', ['-ilc', 'printf "__DR__%s__DR__" "$PATH"'], { encoding: 'utf8', timeout: 5000 })
+    const path = out.split('__DR__')[1]
+    if (path) process.env.PATH = path
+  } catch { /* keep the inherited PATH */ }
+}
+
+const samePath = (a: string, b: string) => (process.platform === 'linux' ? a === b : a.toLowerCase() === b.toLowerCase())
 
 let win: BrowserWindow | null = null
 let projects: Project[] = []
@@ -46,7 +59,7 @@ function addPaths(paths: string[]) {
       if (typeof raw !== 'string' || !raw) continue
       const dir = resolve(raw)
       const name = basename(dir)
-      if (projects.some((p) => p.path.toLowerCase() === dir.toLowerCase())) { skipped.push(`${name} (already added)`); continue }
+      if (projects.some((p) => samePath(p.path, dir))) { skipped.push(`${name} (already added)`); continue }
       if (!(await stat(dir).then((s) => s.isDirectory(), () => false))) { skipped.push(`${name} (not a folder)`); continue }
       const detected = await detect(dir)
       const port = await allocatePort(takenPorts(), detected.ports)

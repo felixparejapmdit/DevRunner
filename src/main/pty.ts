@@ -5,7 +5,8 @@ const sessions = new Map<string, pty.IPty>()
 
 export function openPty(id: string, cwd: string, send: (ch: string, ...args: unknown[]) => void) {
   if (sessions.has(id)) return
-  const shell = process.platform === 'win32' ? 'powershell.exe' : process.env.SHELL || 'bash'
+  const shell = process.platform === 'win32' ? 'powershell.exe'
+    : process.env.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash')
   const p = pty.spawn(shell, [], { name: 'xterm-256color', cols: 100, rows: 30, cwd, env: process.env as Record<string, string> })
   sessions.set(id, p)
   p.onData((d) => send('pty:data', id, d))

@@ -53,6 +53,18 @@ test.describe.serial('DevRunner', () => {
     await win.screenshot({ path: join(root, 'test-results/running.png') })
   })
 
+  test('the workspace terminal runs commands in the project folder', async () => {
+    await win.evaluate(async () => {
+      const [p] = await window.api.list()
+      ;(window as unknown as { ptyOut: string }).ptyOut = ''
+      window.api.onPtyData((id, d) => { if (id === p.id) (window as unknown as { ptyOut: string }).ptyOut += d })
+      // node -e works the same in PowerShell, zsh and bash; the output 'DROK' differs from the typed text.
+      setTimeout(() => window.api.ptyWrite(p.id, `node -e "console.log('DR'+'OK', process.cwd())"\r`), 1500)
+    })
+    const out = () => win.evaluate(() => (window as unknown as { ptyOut: string }).ptyOut)
+    await expect.poll(out, { timeout: 20_000 }).toMatch(/DROK .*alpha/)
+  })
+
   test('Pause kills the process tree and frees the port', async () => {
     const port = await portOf('alpha')
     await win.getByRole('button', { name: 'Pause alpha' }).click()

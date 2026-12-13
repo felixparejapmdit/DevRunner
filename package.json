@@ -15,14 +15,17 @@
     "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test \"tests/unit/*.test.mts\"",
     "test:e2e": "electron-vite build && playwright test",
     "test": "npm run typecheck && npm run test:unit && npm run test:e2e",
-    "dist": "electron-vite build && electron-builder --win"
+    "dist": "electron-vite build && electron-builder --publish never"
   },
   "build": {
     "appId": "com.devrunner.app",
     "productName": "DevRunner",
     "files": ["out/**", "package.json"],
     "asarUnpack": ["node_modules/node-pty/**"],
+    "npmRebuild": false,
     "win": { "target": ["nsis", "portable"] },
+    "mac": { "target": ["dmg", "zip"], "category": "public.app-category.developer-tools" },
+    "linux": { "target": ["AppImage", "tar.gz"], "category": "Development" },
     "directories": { "output": "release" }
   },
   "dependencies": {

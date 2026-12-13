@@ -47,11 +47,21 @@ const lastLines = (r: Run) =>
 
 const alive = (c?: ChildProcess) => !!c && c.exitCode === null && c.signalCode === null
 
-/** Windows: kill the whole process tree (shell + dev server + its workers). */
+const isWin = process.platform === 'win32'
+
+/** Signal the child's whole process group (POSIX: the child was spawned detached, so it leads its own group). */
+function signalGroup(child: ChildProcess, sig: NodeJS.Signals) {
+  try { process.kill(-child.pid!, sig) } catch { /* group already gone */ }
+}
+
+/** Kill the whole process tree (shell + dev server + its workers). */
 const killTree = (child: ChildProcess) =>
   new Promise<void>((resolve) => {
-    if (process.platform !== 'win32' || !child.pid) { child.kill(); return resolve() } // shortcut: non-Windows kills only the shell; use detached process groups if DevRunner ships for macOS/Linux
-    execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], () => resolve())
+    if (!child.pid) return resolve()
+    if (isWin) return void execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], () => resolve())
+    signalGroup(child, 'SIGTERM') // graceful first
+    setTimeout(() => signalGroup(child, 'SIGKILL'), 3000) // then anything that ignored SIGTERM
+    resolve()
   })
 
 export function start(p: Project, port: number): void {
@@ -65,7 +75,7 @@ export function start(p: Project, port: number): void {
   const command = p.command.replaceAll('{PORT}', String(port))
   append(r, `> ${command}\n`)
   const child = spawn(command, {
-    cwd, shell: true, windowsHide: true,
+    cwd, shell: true, windowsHide: true, detached: !isWin,
     env: { ...process.env, ...p.env, PORT: String(port), BROWSER: 'none' }
   })
   r.child = child
@@ -129,8 +139,8 @@ export function stopAllSync() {
   for (const r of runs.values()) {
     if (!alive(r.child) || !r.child!.pid) continue
     try {
-      if (process.platform === 'win32') execFileSync('taskkill', ['/PID', String(r.child!.pid), '/T', '/F'], { stdio: 'ignore' })
-      else r.child!.kill()
+      if (isWin) execFileSync('taskkill', ['/PID', String(r.child!.pid), '/T', '/F'], { stdio: 'ignore' })
+      else signalGroup(r.child!, 'SIGKILL')
     } catch { /* already gone */ }
   }
 }
