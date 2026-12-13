@@ -37,6 +37,12 @@ const PROBE_SKIP = new Set(['node_modules', 'target', 'venv', '__pycache__'])
  */
 export async function detect(dir: string): Promise<Detected> {
   const root = await detectAt(dir)
+  // Tauri: the Rust crate is a desktop shell around a web UI; the UI's dev server is what runs and previews.
+  if (root.stack === 'Rust') for (const sub of await subdirs(dir)) {
+    if (!(await exists(join(sub, 'src-tauri', 'tauri.conf.json')))) continue
+    const ui = await detectAt(sub)
+    if (ui.command && ui.stack !== 'Static') return { ...ui, cwd: relative(dir, sub).replaceAll('\\', '/'), gitRemote: root.gitRemote }
+  }
   if (root.command) return root
   const found = await probe(dir)
   if (found) return { ...found, gitRemote: root.gitRemote }

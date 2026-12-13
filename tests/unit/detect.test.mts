@@ -99,6 +99,15 @@ test('Cargo workspace runs the server crate, not plain cargo run', async () => {
   assert.equal((await detect(project({ 'Cargo.toml': '[package]\nname = "solo"', 'src/main.rs': '' }))).command, 'cargo run')
 })
 
+test('Tauri workspace runs the web UI dev server, not the desktop crate', async () => {
+  const d = await detect(project({
+    'Cargo.toml': '[workspace]\nmembers = ["app/src-tauri"]',
+    'app/src-tauri/Cargo.toml': '[package]\nname = "my-app"', 'app/src-tauri/src/main.rs': '', 'app/src-tauri/tauri.conf.json': '{}',
+    'app/package.json': JSON.stringify({ scripts: { dev: 'vite', tauri: 'tauri' }, devDependencies: { vite: '8' } }), 'app/node_modules/.keep': ''
+  }))
+  assert.deepEqual([d.stack, d.cwd, d.command], ['Vite', 'app', 'npm run dev -- --port {PORT} --strictPort'])
+})
+
 test('composePorts reads published host ports in every compose form', () => {
   assert.deepEqual(composePorts('ports:\n  - "127.0.0.1:8877:8766"\n  - 3000:3000/tcp\n  - \'9000:90\'\n  - "${PORT}:80"'), [8877, 3000, 9000])
 })
