@@ -27,7 +27,8 @@ function getTerm(id: string) {
     term.onData((d) => api.ptyWrite(id, d))
     t = { term, fit, el, opened: false }
     terms.set(id, t)
-    void api.ptyOpen(id)
+    api.ptyOpen(id).catch((e: unknown) =>
+      term.write(`\x1b[31mCould not start the terminal: ${String((e as Error)?.message ?? e).replace(/^Error invoking remote method '[^']+': /, '')}\x1b[0m\r\n`))
   }
   return t
 }

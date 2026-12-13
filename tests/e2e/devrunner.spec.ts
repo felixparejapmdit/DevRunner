@@ -58,6 +58,7 @@ test.describe.serial('DevRunner', () => {
       const [p] = await window.api.list()
       ;(window as unknown as { ptyOut: string }).ptyOut = ''
       window.api.onPtyData((id, d) => { if (id === p.id) (window as unknown as { ptyOut: string }).ptyOut += d })
+      await window.api.ptyOpen(p.id) // no-op if already open; rejects with the real error if the shell cannot start
       // node -e works the same in PowerShell, zsh and bash; the output 'DROK' differs from the typed text.
       setTimeout(() => window.api.ptyWrite(p.id, `node -e "console.log('DR'+'OK', process.cwd())"\r`), 1500)
     })
