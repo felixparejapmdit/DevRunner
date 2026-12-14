@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { composePorts, detect, normalizeRemote } from '../../src/main/detect.ts'
+import { composePorts, detect, normalizeRemote, scanProject } from '../../src/main/detect.ts'
 
 function project(files: Record<string, string>) {
   const dir = mkdtempSync(join(tmpdir(), 'devrunner-detect-'))
@@ -42,12 +42,18 @@ test('Python, PHP, Rust, Docker stacks', async () => {
   const fastapi = await detect(project({ 'requirements.txt': 'fastapi\nuvicorn', 'main.py': '' }))
   assert.match(fastapi.command, /^\.venv[\\/](Scripts|bin)[\\/]python -m uvicorn main:app --reload --port \{PORT\}$/)
   assert.match(fastapi.installHint!, /^python3? -m venv \.venv && \.venv[\\/](Scripts|bin)[\\/]python -m pip install -r requirements\.txt$/)
+  const pyprojectOnly = await detect(project({ 'pyproject.toml': '[project]\ndependencies = ["flask"]', 'main.py': '' }))
+  assert.match(pyprojectOnly.command, /^\.venv[\\/](Scripts|bin)[\\/]python -m flask /)
+  assert.match(pyprojectOnly.installHint!, /pip install -e \.$/)
+  assert.equal((await detect(project({ 'main.py': '' }))).stack, 'Python')
   const withVenv = await detect(project({ 'requirements.txt': 'flask', 'venv/pyvenv.cfg': '', 'app.py': '' }))
   assert.match(withVenv.command, /^venv[\\/](Scripts|bin)[\\/]python -m flask --app app run --port \{PORT\}$/)
   assert.equal(withVenv.installHint, undefined)
   assert.equal((await detect(project({ 'pyproject.toml': 'dependencies=["streamlit"]', 'uv.lock': '', 'app.py': '' }))).command, 'uv run python -m streamlit run app.py --server.port {PORT}')
   assert.equal((await detect(project({ 'manage.py': '' }))).stack, 'Django')
-  assert.equal((await detect(project({ artisan: '', 'composer.json': '{}' }))).command, 'php artisan serve --port={PORT}')
+  const laravel = await detect(project({ artisan: '', 'composer.json': '{}' }))
+  assert.equal(laravel.command, 'php artisan serve --port={PORT}')
+  assert.equal(laravel.installHint, 'composer install')
   assert.equal((await detect(project({ 'index.php': '' }))).command, 'php -S localhost:{PORT}')
   assert.equal((await detect(project({ 'Cargo.toml': '[package]' }))).stack, 'Rust')
   assert.deepEqual((await detect(project({ 'docker-compose.yml': 'ports:\n  - "8081:80"' }))).ports, [8081])
@@ -86,6 +92,19 @@ test('deep probe finds a runnable app in a subfolder (2 levels), skipping node_m
   const tooDeep = await detect(project({ 'a/b/c/manage.py': '' }))
   assert.equal(tooDeep.command, 'devrunner-static .')
   assert.equal(tooDeep.cwd, undefined)
+})
+
+test('deep probe reports multiple runnable monorepo apps as ambiguous', async () => {
+  const dir = project({
+    'apps/web/package.json': JSON.stringify({ scripts: { dev: 'vite' }, devDependencies: { vite: '8' } }),
+    'apps/admin/package.json': JSON.stringify({ scripts: { start: 'next dev' }, dependencies: { next: '16' } }),
+    'apps/admin/node_modules/.keep': ''
+  })
+  const scan = await scanProject(dir)
+  assert.equal(scan.confidence, 'ambiguous')
+  assert.equal(scan.candidates.length, 2)
+  assert.ok(scan.candidates.some((d) => d.cwd === 'apps/web'))
+  assert.ok(scan.candidates.some((d) => d.cwd === 'apps/admin'))
 })
 
 test('Cargo workspace runs the server crate, not plain cargo run', async () => {

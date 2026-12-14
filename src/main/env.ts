@@ -36,10 +36,14 @@ function toolchainDirs(env: NodeJS.ProcessEnv): string[] {
   const home = getEnv(env, 'USERPROFILE') ?? ''
   const local = getEnv(env, 'LOCALAPPDATA') ?? join(home, 'AppData', 'Local')
   const roaming = getEnv(env, 'APPDATA') ?? join(home, 'AppData', 'Roaming')
+  const nvmHome = getEnv(env, 'NVM_HOME') ?? join(roaming, 'nvm')
   return [
-    join(home, '.cargo', 'bin'), getEnv(env, 'NVM_SYMLINK') ?? '', join(roaming, 'npm'), join(home, '.bun', 'bin'), join(local, 'pnpm'),
+    join(home, '.cargo', 'bin'), getEnv(env, 'NVM_SYMLINK') ?? '', join(nvmHome, 'current'), ...subdirs(nvmHome),
+    'C:\\Program Files\\nodejs', join(local, 'Programs', 'nodejs'), join(roaming, 'npm'),
+    join(home, '.bun', 'bin'), join(local, 'Programs', 'Bun'), join(local, 'pnpm'),
     ...subdirs(join(local, 'Programs', 'Python')).flatMap((d) => [d, join(d, 'Scripts')]),
-    ...subdirs('C:\\laragon\\bin\\php'), 'C:\\xampp\\php', join(home, '.config', 'herd', 'bin'),
+    ...subdirs('C:\\laragon\\bin\\php'), 'C:\\xampp\\php', 'C:\\tools\\php',
+    join(home, '.config', 'herd', 'bin'), 'C:\\Program Files\\Herd\\bin',
     'C:\\ProgramData\\ComposerSetup\\bin', 'C:\\Program Files\\Docker\\Docker\\resources\\bin'
   ].filter((d) => d && existsSync(d))
 }

@@ -1,6 +1,6 @@
 // Typed, minimal bridge: the renderer gets these functions and nothing else from Node/Electron.
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import type { Bounds, ProjectView } from '../shared/types'
+import type { Bounds, ProjectView, ResolverSettings } from '../shared/types'
 
 type AddResult = { added: string[]; skipped: string[] }
 export type PreviewState = { url: string; canBack: boolean; canForward: boolean }
@@ -20,6 +20,9 @@ const api = {
   pathForFile: (file: File) => webUtils.getPathForFile(file),
   update: (id: string, patch: { command?: string; cwd?: string; port?: number; env?: Record<string, string> }): Promise<void> =>
     ipcRenderer.invoke('projects:update', id, patch),
+  getResolverSettings: (): Promise<ResolverSettings> => ipcRenderer.invoke('settings:resolver:get'),
+  saveResolverSettings: (settings: { endpoint: string; model: string; apiKey?: string; clearApiKey?: boolean }): Promise<ResolverSettings> =>
+    ipcRenderer.invoke('settings:resolver:save', settings),
   remove: (id: string): Promise<void> => ipcRenderer.invoke('projects:remove', id),
   play: (id: string): Promise<void> => ipcRenderer.invoke('run:play', id),
   pause: (id: string): Promise<void> => ipcRenderer.invoke('run:pause', id),

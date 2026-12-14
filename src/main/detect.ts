@@ -29,24 +29,53 @@ export function composePorts(compose: string): number[] {
 
 /** Command for DevRunner's built-in static file server; the argument is the folder to serve, relative to cwd. */
 export const STATIC_CMD = 'devrunner-static'
-const PROBE_SKIP = new Set(['node_modules', 'target', 'venv', '__pycache__'])
+const PROBE_SKIP = new Set(['.git', 'node_modules', 'target', 'venv', '.venv', '__pycache__'])
+
+export interface DetectionScan {
+  detected: Detected
+  confidence: 'high' | 'low' | 'ambiguous'
+  candidates: Detected[]
+}
 
 /**
  * Detect how to run a project folder. Never returns an empty command:
  * 1. the folder itself, 2. a runnable subfolder up to 2 levels deep, 3. browse the folder with the static server.
  */
 export async function detect(dir: string): Promise<Detected> {
+  return (await scanProject(dir)).detected
+}
+
+/** Resolve a folder locally and report whether a human or AI resolver needs to choose between candidates. */
+export async function scanProject(dir: string): Promise<DetectionScan> {
   const root = await detectAt(dir)
   // Tauri: the Rust crate is a desktop shell around a web UI; the UI's dev server is what runs and previews.
-  if (root.stack === 'Rust') for (const sub of await subdirs(dir)) {
-    if (!(await exists(join(sub, 'src-tauri', 'tauri.conf.json')))) continue
-    const ui = await detectAt(sub)
-    if (ui.command && ui.stack !== 'Static') return { ...ui, cwd: relative(dir, sub).replaceAll('\\', '/'), gitRemote: root.gitRemote }
+  if (root.stack === 'Rust') {
+    let level = await subdirs(dir)
+    const uiCandidates: Detected[] = []
+    for (let depth = 1; depth <= 2 && level.length; depth++) {
+      const next: string[] = []
+      for (const sub of level) {
+        if (await exists(join(sub, 'src-tauri', 'tauri.conf.json'))) {
+          const ui = await detectAt(sub)
+          if (ui.command && ui.stack !== 'Static') uiCandidates.push({ ...ui, cwd: relative(dir, sub).replaceAll('\\', '/'), gitRemote: root.gitRemote })
+        }
+        if (depth < 2) next.push(...(await subdirs(sub)))
+      }
+      level = next
+    }
+    if (uiCandidates.length === 1) return { detected: uiCandidates[0], confidence: 'high', candidates: uiCandidates }
+    if (uiCandidates.length > 1) return { detected: uiCandidates[0], confidence: 'ambiguous', candidates: uiCandidates }
   }
-  if (root.command) return root
-  const found = await probe(dir)
-  if (found) return { ...found, gitRemote: root.gitRemote }
-  return { ...root, stack: 'Static', command: `${STATIC_CMD} .` } // docs/assets only: browse the files
+  if (root.command) return { detected: root, confidence: 'high', candidates: [root] }
+  const found = await probeCandidates(dir)
+  const runnable = found.filter((d) => d.stack !== 'Static')
+  if (runnable.length === 1) return { detected: { ...runnable[0], gitRemote: root.gitRemote }, confidence: 'high', candidates: runnable }
+  if (runnable.length > 1) return { detected: { ...runnable[0], gitRemote: root.gitRemote }, confidence: 'ambiguous', candidates: runnable }
+  if (found.length === 1) return { detected: { ...found[0], gitRemote: root.gitRemote }, confidence: 'high', candidates: found }
+  if (found.length > 1) return { detected: { ...found[0], gitRemote: root.gitRemote }, confidence: 'ambiguous', candidates: found }
+  // Keep a useful browse fallback for projects without a runnable manifest. The low confidence tells Play to
+  // try the configured smart resolver before launching it.
+  return { detected: { ...root, stack: 'Static', command: `${STATIC_CMD} .` }, confidence: 'low', candidates: [] }
 }
 
 async function subdirs(dir: string): Promise<string[]> {
@@ -54,28 +83,27 @@ async function subdirs(dir: string): Promise<string[]> {
   return entries.filter((e) => e.isDirectory() && !e.name.startsWith('.') && !PROBE_SKIP.has(e.name)).map((e) => join(dir, e.name)).sort()
 }
 
-/** Breadth-first, 2 levels: a framework project wins over a static site; shallower wins over deeper. */
-async function probe(root: string): Promise<Detected | undefined> {
+/** Breadth-first, 2 levels. Keep all candidates so Play can send ambiguous monorepos to the smart resolver. */
+async function probeCandidates(root: string): Promise<Detected[]> {
   let level = await subdirs(root)
-  let staticHit: Detected | undefined
+  const found: Detected[] = []
   for (let depth = 1; depth <= 2 && level.length; depth++) {
     const next: string[] = []
     for (const dir of level) {
       const d = await detectAt(dir)
       const hit = { ...d, cwd: relative(root, dir).replaceAll('\\', '/') }
-      if (d.command && d.stack !== 'Static') return hit
-      if (d.command && !staticHit) staticHit = hit
+      if (d.command) found.push(hit)
       if (depth < 2) next.push(...(await subdirs(dir)))
     }
     level = next
   }
-  return staticHit
+  return found
 }
 
 /** Detection for one folder only; command is '' when nothing runnable is found there. */
 async function detectAt(dir: string): Promise<Detected> {
   const f = (name: string) => join(dir, name)
-  const [pkgRaw, gitCfg, envRaw, viteCfg, compose, pyproject, reqs, hasArtisan, hasManage, hasCargo, hasComposer, hasIndexPhp, hasIndexHtml] =
+  const [pkgRaw, gitCfg, envRaw, viteCfg, compose, pyproject, reqs, hasArtisan, hasManage, hasCargo, hasComposer, hasIndexPhp, hasPublicIndexPhp, hasIndexHtml] =
     await Promise.all([
       read(f('package.json')),
       read(f('.git/config')),
@@ -89,6 +117,7 @@ async function detectAt(dir: string): Promise<Detected> {
       exists(f('Cargo.toml')),
       exists(f('composer.json')),
       exists(f('index.php')),
+      exists(f('public/index.php')),
       exists(f('index.html'))
     ])
 
@@ -132,16 +161,19 @@ async function detectAt(dir: string): Promise<Detected> {
   }
 
   const py = (pyproject + '\n' + reqs).toLowerCase()
-  if (hasManage || py.trim()) {
+  const hasPythonEntry = (await Promise.all(['main.py', 'app.py', 'index.py'].map((n) => exists(f(n))))).some(Boolean)
+  if (hasManage || py.trim() || hasPythonEntry) {
     const pm = (await exists(f('uv.lock'))) ? 'uv' : (await exists(f('poetry.lock'))) ? 'poetry' : 'python'
+    const hasPythonDeps = !!reqs.trim() || /^\s*dependencies\s*=|^\s*\[tool\.poetry\.dependencies\]/m.test(pyproject)
     const pre = pm === 'python' ? '' : `${pm} run `
     // Run inside the project's own venv; when one is needed but missing, the install step creates .venv
     // (never installs into the system Python). uv/poetry manage their own venv.
     const venvDir = (await exists(f('.venv'))) ? '.venv' : (await exists(f('venv'))) ? 'venv' : ''
     const venvPy = (d: string) => (process.platform === 'win32' ? `${d}\\Scripts\\python` : `${d}/bin/python`)
-    const python = pre ? 'python' : venvDir ? venvPy(venvDir) : reqs ? venvPy('.venv') : sysPython
+    const python = pre ? 'python' : venvDir ? venvPy(venvDir) : hasPythonDeps ? venvPy('.venv') : sysPython
     const installHint = venvDir ? undefined : pm === 'uv' ? 'uv sync' : pm === 'poetry' ? 'poetry install'
-      : reqs ? `${sysPython} -m venv .venv && ${venvPy('.venv')} -m pip install -r requirements.txt` : undefined
+      : reqs ? `${sysPython} -m venv .venv && ${venvPy('.venv')} -m pip install -r requirements.txt`
+      : hasPythonDeps ? `${sysPython} -m venv .venv && ${venvPy('.venv')} -m pip install -e .` : undefined
     const entry = (await exists(f('main.py'))) ? 'main' : (await exists(f('app.py'))) ? 'app' : 'main'
     const py$ = `${pre}${python}`
     const [stack, command] = hasManage ? ['Django', `${py$} manage.py runserver {PORT}`]
@@ -166,7 +198,9 @@ async function detectAt(dir: string): Promise<Detected> {
     return { ...base, stack: 'Rust', packageManager: 'cargo', command: bin ? `cargo run -p ${bin}` : 'cargo run', ports: findPorts(envPort) }
   }
   if (compose.trim()) return { ...base, stack: 'Docker', packageManager: 'docker', command: 'docker compose up', ports: composePorts(compose) }
-  if (hasComposer || hasIndexPhp) return { ...base, stack: 'PHP', packageManager: 'php', command: 'php -S localhost:{PORT}', ports: findPorts(envPort) }
+  if (hasIndexPhp || hasPublicIndexPhp) return { ...base, stack: 'PHP', packageManager: hasComposer ? 'composer' : 'php',
+    command: hasPublicIndexPhp ? 'php -S localhost:{PORT} -t public' : 'php -S localhost:{PORT}',
+    installHint: hasComposer && !(await exists(f('vendor'))) ? 'composer install' : undefined, ports: findPorts(envPort) }
   // Frontend/docs assets: serve the built output when present, else the folder itself.
   for (const out of ['dist', 'build', 'public']) {
     if (await exists(join(dir, out, 'index.html'))) return { ...(node ?? base), stack: 'Static', packageManager: node?.packageManager ?? '', command: `${STATIC_CMD} ${out}`, ports: [] }

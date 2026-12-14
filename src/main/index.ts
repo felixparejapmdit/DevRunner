@@ -1,17 +1,18 @@
 import { app, BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync, statSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
-import { basename, dirname, extname, join, relative, resolve, isAbsolute } from 'node:path'
-import { detect, STATIC_CMD } from './detect'
+import { basename, dirname, extname, join, relative, resolve, isAbsolute, sep } from 'node:path'
+import { detect, scanProject, STATIC_CMD } from './detect'
+import { getResolverSettings, resolveRunRecipe, saveAIResolverSettings } from './ai-resolver'
 import { resolveWindowsPath } from './env'
 import { allocatePort, isPortFree } from './ports'
-import { activePorts, getLog, getRuntime, initRunner, isActive, markStarting, start, stop, stopAllSync } from './runner'
+import { activePorts, failPreparing, getLog, getRuntime, initRunner, isActive, markStarting, setPreparationPhase, start, stop, stopAllSync } from './runner'
 import { killAllPty, killPty, openPty, resizePty, writePty } from './pty'
 import { createPreview } from './preview'
 import { loadProjects, saveProjects } from './store'
-import type { Bounds, Project } from '../shared/types'
+import type { Bounds, PortFlagStrategy, Project, RunRecipe } from '../shared/types'
 
 if (process.env.DEVRUNNER_DATA_DIR) app.setPath('userData', process.env.DEVRUNNER_DATA_DIR) // isolated data for tests
 
@@ -37,6 +38,7 @@ const samePath =(a: string, b: string) => (process.platform === 'linux' ? a === 
 
 let win: BrowserWindow | null = null
 let projects: Project[] = []
+const pendingRecipes = new Map<string, RunRecipe>()
 
 const send = (ch: string, ...args: unknown[]) => { if (win && !win.isDestroyed()) win.webContents.send(ch, ...args) }
 const views = () => projects.map((p) => ({ ...p, ...getRuntime(p.id) }))
@@ -60,6 +62,46 @@ function serial<T>(fn: () => Promise<T>): Promise<T> {
 /** Every port held by another registered project, plus ports running projects actually bound. */
 const takenPorts = (exceptId?: string) =>
   new Set([...projects.filter((p) => p.id !== exceptId).map((p) => p.port), ...activePorts()])
+
+function portStrategy(command: string, stack: string): PortFlagStrategy {
+  if (command.startsWith(STATIC_CMD)) return 'static_fallback'
+  if (/artisan\s+serve/i.test(command)) return 'artisan'
+  if (/uvicorn/i.test(command)) return 'uvicorn'
+  if (/streamlit/i.test(command)) return 'streamlit'
+  if (/\s-p\s*(?:=\s*)?\{PORT\}/i.test(command)) return 'cli_p'
+  if (/--port(?:=|\s+)\{PORT\}/i.test(command)) return 'cli_port'
+  if (command.includes('{PORT}')) return 'cli_port'
+  return stack === 'Docker' ? 'none' : 'env_PORT'
+}
+
+function recipeFor(p: Project): RunRecipe {
+  return p.recipe ?? {
+    workingDirectory: p.cwd,
+    command: p.command,
+    envOverrides: { ...p.env },
+    portFlagStrategy: portStrategy(p.command, p.detected.stack),
+    stack: p.detected.stack,
+    ...(p.detected.installHint ? { installCommand: p.detected.installHint } : {})
+  }
+}
+
+function recipeDirectory(p: Project, recipe: RunRecipe): string | undefined {
+  if (!recipe || typeof recipe.workingDirectory !== 'string' || typeof recipe.command !== 'string' || !recipe.command.trim() ||
+      typeof recipe.stack !== 'string' || !recipe.envOverrides || typeof recipe.envOverrides !== 'object' || Array.isArray(recipe.envOverrides) ||
+      Object.entries(recipe.envOverrides).some(([key, value]) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || typeof value !== 'string') ||
+      !['env_PORT', 'cli_port', 'cli_p', 'artisan', 'uvicorn', 'streamlit', 'static_fallback', 'none'].includes(recipe.portFlagStrategy) ||
+      isAbsolute(recipe.workingDirectory)) return undefined
+  const directory = resolve(p.path, recipe.workingDirectory || '.')
+  const rel = relative(p.path, directory)
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return undefined
+  try {
+    const realRoot = realpathSync(p.path)
+    const realDirectory = realpathSync(directory)
+    const realRel = relative(realRoot, realDirectory)
+    if (realRel === '..' || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) return undefined
+    return statSync(realDirectory).isDirectory() ? rel : undefined
+  } catch { return undefined }
+}
 
 function addPaths(paths: string[]) {
   return serial(async () => {
@@ -87,12 +129,13 @@ function addPaths(paths: string[]) {
  */
 async function redetect(p: Project, force = false) {
   if (!existsSync(p.path)) return
-  const d = await detect(p.path).catch(() => null)
-  if (!d) return
-  if (force || (!p.verified && p.command === p.detected.command)) p.command = d.command
-  if (force || (!p.verified && p.cwd === (p.detected.cwd ?? ''))) p.cwd = d.cwd ?? ''
-  if (force) p.verified = false
-  p.detected = d
+  const previous = p.detected
+  const scan = await scanProject(p.path).catch(() => null)
+  if (!scan) return
+  if (force || (!p.verified && p.command === previous.command)) p.command = scan.detected.command
+  if (force || (!p.verified && p.cwd === (previous.cwd ?? ''))) p.cwd = scan.detected.cwd ?? ''
+  if (force) { p.verified = false; p.recipe = undefined }
+  p.detected = scan.detected
 }
 
 /** Auto-Detect & Retry: forget the saved run config, detect again from scratch, then Play. */
@@ -152,26 +195,74 @@ async function play(id: string) {
   const p = find(id)
   if (isActive(id)) return
   markStarting(id, 'Preparing…')
-  // Detect at Play time so the run matches the folder as it is now (deps installed or not, new scripts).
-  await redetect(p)
-  saveProjects(projects)
-  broadcast()
-  if (/^docker\b/.test(p.command)) await ensureDocker(p.name)
-  if (getRuntime(id).status !== 'Starting') return // paused while preparing
-  // Docker publishes a fixed host port from compose: use it (DevRunner can't move it) unless another project owns it.
-  const fixed = p.detected.stack === 'Docker' ? p.detected.ports[0] : undefined
-  if (fixed && fixed !== p.port && !takenPorts(p.id).has(fixed)) { p.port = fixed; saveProjects(projects); broadcast() }
-  // If something outside DevRunner grabbed this port, move to the next unique free port (never kill the other process).
-  if (!fixed) await serial(async () => {
-    if (await isPortFree(p.port)) return
-    const old = p.port
-    p.port = await allocatePort(takenPorts(p.id))
+  try {
+    let cachedRecipe: RunRecipe | undefined
+    if (p.verified && p.recipe && recipeDirectory(p, p.recipe) !== undefined) {
+      // Tier 1: a previously successful recipe starts without scanning or contacting an AI provider.
+      cachedRecipe = p.recipe
+      p.cwd = p.recipe.workingDirectory
+      p.command = p.recipe.command
+      p.env = { ...p.recipe.envOverrides }
+      p.detected = { ...p.detected, stack: p.recipe.stack, command: p.recipe.command, cwd: p.recipe.workingDirectory,
+        installHint: undefined }
+    } else {
+      if (p.recipe) { p.recipe = undefined; p.verified = false }
+
+      // Tier 2: re-scan the current folder, including runnable subprojects up to two levels down.
+      const previous = p.detected
+      const customConfig = p.command !== previous.command || p.cwd !== (previous.cwd ?? '')
+      const scan = await scanProject(p.path)
+      if (getRuntime(id).status !== 'Starting') return
+      p.detected = scan.detected
+      if (!customConfig) {
+        p.command = scan.detected.command
+        p.cwd = scan.detected.cwd ?? ''
+      }
+
+      // Tier 3: call the configured provider only when the local scan is uncertain.
+      const settings = scan.confidence === 'high' || customConfig ? undefined : await getResolverSettings()
+      if (settings?.endpoint && settings.model && settings.apiKeyConfigured) {
+        setPreparationPhase(id, 'AI analyzing setup…')
+        const resolved = await resolveRunRecipe(p.path)
+        if (getRuntime(id).status !== 'Starting') return
+        p.command = resolved.command
+        p.cwd = resolved.workingDirectory
+        p.env = { ...p.env, ...resolved.envOverrides }
+        p.detected = { ...p.detected, stack: resolved.stack, command: resolved.command, cwd: resolved.workingDirectory,
+          installHint: resolved.installCommand }
+        pendingRecipes.set(id, resolved)
+      } else if (scan.confidence === 'ambiguous' && !customConfig) {
+        throw new Error('Several runnable apps were found in this monorepo. Configure the AI resolver in Settings or choose a command and working directory in Edit Run Config.')
+      }
+    }
+
+    if (getRuntime(id).status !== 'Starting') return // paused while scanning or resolving
+    if (!p.command.trim()) throw new Error('The project has no runnable command. Configure the AI resolver in Settings or set a command in Edit Run Config.')
     saveProjects(projects)
-    send('notice', `${p.name}: port ${old} is in use by another program. Switched to ${p.port}.`)
-  })
-  const prep = p.detected.installHint
-  if (prep) send('notice', `${p.name}: installing dependencies first (${prep}). This can take a few minutes.`)
-  start(p, p.port, prep, fixed)
+    broadcast()
+    if (/^docker\b/.test(p.command)) await ensureDocker(p.name)
+    if (getRuntime(id).status !== 'Starting') return
+
+    // Docker publishes a fixed host port from compose; all other runs use the project's assigned port.
+    const fixed = p.detected.stack === 'Docker' ? p.detected.ports[0] : undefined
+    if (fixed && fixed !== p.port && !takenPorts(p.id).has(fixed)) { p.port = fixed; saveProjects(projects); broadcast() }
+    if (!fixed) await serial(async () => {
+      if (await isPortFree(p.port)) return
+      const old = p.port
+      p.port = await allocatePort(takenPorts(p.id))
+      saveProjects(projects)
+      send('notice', `${p.name}: port ${old} is in use by another program. Switched to ${p.port}.`)
+    })
+    const prep = p.detected.installHint
+    if (prep) send('notice', `${p.name}: installing dependencies first (${prep}). This can take a few minutes.`)
+    if (cachedRecipe) pendingRecipes.set(id, cachedRecipe)
+    else if (!pendingRecipes.has(id)) pendingRecipes.set(id, recipeFor(p))
+    start(p, p.port, prep, fixed)
+  } catch (error) {
+    const message = String((error as Error)?.message ?? error)
+    failPreparing(id, message)
+    throw error
+  }
 }
 
 function update(id: string, patch: { command?: unknown; cwd?: unknown; port?: unknown; env?: unknown }) {
@@ -199,7 +290,9 @@ function update(id: string, patch: { command?: unknown; cwd?: unknown; port?: un
     }
     next.env = env
   }
+  const invalidatesRecipe = next.command !== p.command || next.cwd !== p.cwd || JSON.stringify(next.env) !== JSON.stringify(p.env)
   Object.assign(p, next)
+  if (invalidatesRecipe) { p.verified = false; p.recipe = undefined; pendingRecipes.delete(id) }
   persist()
 }
 
@@ -234,13 +327,27 @@ function createWindow() {
 
 app.whenReady().then(() => {
   projects = loadProjects()
+  // Upgrade records from earlier versions that saved a verified command/cwd but not a RunRecipe.
+  for (const p of projects) if (p.verified && !p.recipe && p.command) {
+    p.recipe = recipeFor(p)
+    p.recipe.installCommand = undefined
+  }
   initRunner({
     onChange: (id) => {
       broadcast()
       const p = projects.find((x) => x.id === id)
       if (!p || getRuntime(id).status !== 'Running') return
-      // A run that reached Running is the verified default from now on (Play reuses it as is).
-      if (!p.verified) { p.verified = true; persist() }
+      // Only cache a recipe after it actually reaches Running. Successful runs no longer need their install step.
+      if (!p.verified || !p.recipe) {
+        const candidate = pendingRecipes.get(id) ?? recipeFor(p)
+        p.recipe = {
+          workingDirectory: p.cwd, command: p.command, envOverrides: { ...p.env },
+          portFlagStrategy: candidate.portFlagStrategy, stack: p.detected.stack
+        }
+        p.verified = true
+        pendingRecipes.delete(id)
+        persist()
+      }
       // Once a run that installed dependencies is up, refresh detection so the "missing" warning clears.
       if (p.detected.installHint) void redetect(p).then(persist)
     },
@@ -256,6 +363,8 @@ app.whenReady().then(() => {
   })
   ipcMain.handle('projects:add', (_e, paths: string[]) => addPaths(Array.isArray(paths) ? paths : []))
   ipcMain.handle('projects:update', (_e, id: string, patch) => update(id, patch ?? {}))
+  ipcMain.handle('settings:resolver:get', () => getResolverSettings())
+  ipcMain.handle('settings:resolver:save', (_e, settings) => saveAIResolverSettings(settings ?? {}))
   ipcMain.handle('projects:remove', (_e, id: string) => remove(id))
   ipcMain.handle('run:play', (_e, id: string) => play(id))
   ipcMain.handle('run:retry', (_e, id: string) => retry(id))

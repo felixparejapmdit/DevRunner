@@ -87,6 +87,18 @@ export function markStarting(id: string, note?: string) {
   onChange(id)
 }
 
+/** Update the preparation sub-label while no child process has been started yet. */
+export function setPreparationPhase(id: string, phase: string) {
+  const r = runs.get(id)
+  if (r && r.runtime.status === 'Starting') set(id, r, { phase })
+}
+
+/** Finish preparation as a normal Failed run when detection or AI resolution cannot produce a command. */
+export function failPreparing(id: string, error: string) {
+  const r = runs.get(id)
+  if (r && r.runtime.status === 'Starting' && !r.child) set(id, r, { status: 'Failed', phase: undefined, error })
+}
+
 /** Killing `docker compose up` leaves the containers running, so stop them explicitly. */
 const composeStop = (r: Run) =>
   new Promise<void>((res) => (r.compose ? execFile('docker', ['compose', 'stop'], { cwd: r.cwd, timeout: 60_000, windowsHide: true }, () => res()) : res()))

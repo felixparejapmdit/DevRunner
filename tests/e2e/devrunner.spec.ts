@@ -2,6 +2,7 @@ import { test, expect, _electron as electron, type ElectronApplication, type Pag
 import { cpSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createServer } from 'node:http'
 import net from 'node:net'
 import { isListening } from '../../src/main/ports'
 
@@ -126,6 +127,67 @@ test.describe.serial('DevRunner', () => {
     expect([saved?.cwd, saved?.verified]).toEqual(['site', true]) // the working run is saved as the default
     await win.getByRole('button', { name: 'Pause delta' }).click()
     await expect(row('delta').getByTestId('status')).toHaveText(/Paused/, { timeout: 20_000 })
+  })
+
+  test('AI resolves an unclear project from sanitized metadata and the verified recipe is reused', async () => {
+    const aiRoot = join(work, 'ai-resolved')
+    mkdirSync(aiRoot, { recursive: true })
+    writeFileSync(join(aiRoot, 'package.json'), JSON.stringify({ scripts: { 'serve:custom': 'node server.js' } }))
+    writeFileSync(join(aiRoot, 'server.js'), `require('node:http').createServer((q,s)=>s.end('AI recipe works')).listen(+process.env.PORT, '127.0.0.1')\n// SOURCE_SENTINEL_DO_NOT_SEND`)
+    writeFileSync(join(aiRoot, '.env'), 'API_TOKEN=PROJECT_SECRET_DO_NOT_SEND\n')
+    writeFileSync(join(aiRoot, 'README.md'), '# AI resolver fixture\nA small app with a custom script name.\n')
+
+    let calls = 0
+    let received = ''
+    let authorization = ''
+    const resolver = createServer((req, res) => {
+      let body = ''
+      req.setEncoding('utf8')
+      req.on('data', (chunk) => { body += chunk })
+      req.on('end', () => {
+        calls++
+        received = body
+        authorization = String(req.headers.authorization ?? '')
+        const result = {
+          stack: 'Node', workingDirectory: '', installCommand: null, startCommand: 'node server.js',
+          portInjection: 'env_PORT', expectedUrlPattern: 'http://localhost:<PORT>', confidence: 0.99, notes: 'Use the custom Node server script.'
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(result) } }] }))
+      })
+    })
+    await new Promise<void>((resolve) => resolver.listen(0, '127.0.0.1', resolve))
+    const address = resolver.address()
+    if (!address || typeof address === 'string') throw new Error('Mock resolver failed to bind')
+    try {
+      await win.evaluate((endpoint) => window.api.saveResolverSettings({ endpoint, model: 'mock-model', apiKey: 'e2e-test-key' }), `http://127.0.0.1:${address.port}/v1`)
+      await win.evaluate((p) => window.api.addPaths([p]), aiRoot)
+      await win.getByRole('button', { name: 'Play ai-resolved' }).click()
+      await expect(row('ai-resolved').getByTestId('phase')).toHaveText(/AI analyzing setup/, { timeout: 30_000 })
+      await expect(row('ai-resolved').getByTestId('status')).toHaveText(/Running/, { timeout: 60_000 })
+      expect(calls).toBe(1)
+      expect(received).toContain('serve:custom')
+      expect(received).not.toContain('PROJECT_SECRET_DO_NOT_SEND')
+      expect(received).not.toContain('SOURCE_SENTINEL_DO_NOT_SEND')
+      expect(received).not.toContain('e2e-test-key')
+      expect(authorization).toBe('Bearer e2e-test-key')
+      expect(Buffer.byteLength(JSON.parse(received).messages[0].content)).toBeLessThanOrEqual(4096 + 1200)
+
+      const saved = await win.evaluate(async () => (await window.api.list()).find((p) => p.name === 'ai-resolved'))
+      expect(saved?.recipe).toMatchObject({ command: 'node server.js', workingDirectory: '', portFlagStrategy: 'env_PORT', stack: 'Node' })
+      const port = await portOf('ai-resolved')
+      await expect.poll(() => previewText(`http://localhost:${port}`), { timeout: 15_000 }).toContain('AI recipe works')
+      await win.getByRole('button', { name: 'Pause ai-resolved' }).click()
+      await expect(row('ai-resolved').getByTestId('status')).toHaveText(/Paused/, { timeout: 20_000 })
+      await win.getByRole('button', { name: 'Play ai-resolved' }).click()
+      await expect(row('ai-resolved').getByTestId('status')).toHaveText(/Running/, { timeout: 30_000 })
+      expect(calls).toBe(1)
+      await win.getByRole('button', { name: 'Pause ai-resolved' }).click()
+      await expect(row('ai-resolved').getByTestId('status')).toHaveText(/Paused/, { timeout: 20_000 })
+    } finally {
+      await win.evaluate(() => window.api.saveResolverSettings({ endpoint: '', model: '', clearApiKey: true }))
+      await new Promise<void>((resolve, reject) => resolver.close((err) => err ? reject(err) : resolve()))
+    }
   })
 
   test('a CLI that exits 0 without a port shows Completed, not Failed', async () => {

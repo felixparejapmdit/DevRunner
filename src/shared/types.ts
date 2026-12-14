@@ -21,6 +21,24 @@ export interface Project {
   env: Record<string, string>
   detected: Detected
   verified?: boolean // command + cwd reached Running once: Play reuses them as-is
+  recipe?: RunRecipe // persisted after a recipe reaches Running
+}
+
+export type PortFlagStrategy = 'env_PORT' | 'cli_port' | 'cli_p' | 'artisan' | 'uvicorn' | 'streamlit' | 'static_fallback' | 'none'
+
+export interface RunRecipe {
+  workingDirectory: string
+  command: string
+  envOverrides: Record<string, string>
+  portFlagStrategy: PortFlagStrategy
+  stack: string
+  installCommand?: string
+}
+
+export interface ResolverSettings {
+  endpoint: string
+  model: string
+  apiKeyConfigured: boolean
 }
 
 export interface Runtime {

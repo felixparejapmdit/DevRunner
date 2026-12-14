@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { ProjectView } from '../../shared/types'
+import type { ProjectView, ResolverSettings } from '../../shared/types'
 
 const api = window.api
 export const errMsg = (e: unknown) =>
@@ -97,6 +97,79 @@ export function EditDrawer({ project, onClose, runInTerminal }: { project: Proje
       <div className="flex justify-end gap-2 border-t border-zinc-200 px-4 py-3 dark:border-zinc-800">
         <button className="rounded-md px-3 py-1.5 text-xs hover:bg-zinc-500/15" onClick={onClose}>Cancel</button>
         <button className="rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-medium text-black hover:bg-emerald-400" onClick={save}>Save</button>
+      </div>
+    </Overlay>
+  )
+}
+
+export function ResolverSettingsDrawer({ onClose }: { onClose: () => void }) {
+  const [settings, setSettings] = useState<ResolverSettings>({ endpoint: '', model: '', apiKeyConfigured: false })
+  const [endpoint, setEndpoint] = useState('')
+  const [model, setModel] = useState('')
+  const [apiKey, setApiKey] = useState('')
+  const [clearApiKey, setClearApiKey] = useState(false)
+  const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    let alive = true
+    void api.getResolverSettings().then((value) => {
+      if (!alive) return
+      setSettings(value)
+      setEndpoint(value.endpoint)
+      setModel(value.model)
+    }).catch((e) => alive && setError(errMsg(e)))
+    return () => { alive = false }
+  }, [])
+
+  const save = async () => {
+    setError('')
+    setSaving(true)
+    try {
+      const value = await api.saveResolverSettings({ endpoint, model, apiKey, clearApiKey })
+      setSettings(value)
+      setApiKey('')
+      setClearApiKey(false)
+      onClose()
+    } catch (e) {
+      setError(errMsg(e))
+    } finally { setSaving(false) }
+  }
+
+  return (
+    <Overlay onClose={onClose} side>
+      <div className="border-b border-zinc-200 px-4 py-3 dark:border-zinc-800">
+        <div className="font-semibold">AI Resolver Settings</div>
+        <div className="mt-0.5 text-xs text-zinc-500">OpenAI-compatible chat completions endpoint</div>
+      </div>
+      <div className="flex-1 space-y-4 overflow-auto px-4 py-4 text-xs">
+        <label className="block">
+          <span className="mb-1 block font-medium">API base URL</span>
+          <input className={input} value={endpoint} onChange={(e) => setEndpoint(e.target.value)} placeholder="https://api.openai.com/v1" />
+          <span className="mt-1 block text-zinc-500">Local HTTP endpoints are accepted on localhost. Remote providers must use HTTPS.</span>
+        </label>
+        <label className="block">
+          <span className="mb-1 block font-medium">Model</span>
+          <input className={input} value={model} onChange={(e) => setModel(e.target.value)} placeholder="gpt-4o-mini" />
+        </label>
+        <label className="block">
+          <span className="mb-1 block font-medium">API key {settings.apiKeyConfigured && <span className="font-normal text-emerald-600">(saved securely)</span>}</span>
+          <input className={input} type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} autoComplete="new-password" placeholder={settings.apiKeyConfigured ? 'Leave blank to keep the saved key' : 'Enter API key'} />
+          <span className="mt-1 block text-zinc-500">The key is encrypted on this device and sent only to the configured endpoint.</span>
+        </label>
+        {settings.apiKeyConfigured && (
+          <label className="flex items-center gap-2 text-zinc-500">
+            <input type="checkbox" checked={clearApiKey} onChange={(e) => setClearApiKey(e.target.checked)} /> Remove saved API key
+          </label>
+        )}
+        <div className="rounded-md border border-zinc-200 bg-zinc-500/5 p-3 text-zinc-500 dark:border-zinc-800">
+          The resolver sends a compact project tree, allow-listed manifests and README excerpt, and detected runtime versions. It never sends source files, .env files, or project credentials.
+        </div>
+        {error && <div className="rounded-md bg-red-500/10 p-2 text-red-500">{error}</div>}
+      </div>
+      <div className="flex justify-end gap-2 border-t border-zinc-200 px-4 py-3 dark:border-zinc-800">
+        <button className="rounded-md px-3 py-1.5 text-xs hover:bg-zinc-500/15" onClick={onClose}>Cancel</button>
+        <button className="rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-medium text-black hover:bg-emerald-400 disabled:opacity-50" disabled={saving} onClick={save}>{saving ? 'Saving…' : 'Save'}</button>
       </div>
     </Overlay>
   )

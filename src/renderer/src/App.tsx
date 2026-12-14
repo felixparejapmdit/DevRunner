@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react'
 import type { ProjectView, Status } from '../../shared/types'
 import { Workspace, disposeTerm } from './Workspace'
-import { EditDrawer, LogsModal, errMsg } from './Dialogs'
+import { EditDrawer, LogsModal, ResolverSettingsDrawer, errMsg } from './Dialogs'
 
 const api = window.api
 
@@ -33,6 +33,7 @@ export default function App() {
   const [active, setActive] = useState<string | null>(null) // shown tab; null = workspace closed
   const [editing, setEditing] = useState<string | null>(null)
   const [logsFor, setLogsFor] = useState<string | null>(null)
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [menuFor, setMenuFor] = useState<string | null>(null)
   const [notices, setNotices] = useState<{ id: number; text: string }[]>([])
   const [dark, setDark] = useState(localStorage.theme !== 'light')
@@ -65,7 +66,7 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); searchRef.current?.focus() }
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') { e.preventDefault(); safe(() => api.pickFolders().then(report)) }
-      if (e.key === 'Escape') { setEditing(null); setLogsFor(null); setMenuFor(null) }
+      if (e.key === 'Escape') { setEditing(null); setLogsFor(null); setSettingsOpen(false); setMenuFor(null) }
     }
     const onClick = () => setMenuFor(null)
     window.addEventListener('keydown', onKey)
@@ -114,7 +115,7 @@ export default function App() {
   const running = projects.filter((p) => p.status === 'Running')
   const editingProject = projects.find((p) => p.id === editing)
   const logsProject = projects.find((p) => p.id === logsFor)
-  const overlayOpen = !!(editingProject || logsProject || menuFor) // native preview view would cover these, so hide it
+  const overlayOpen = !!(editingProject || logsProject || settingsOpen || menuFor) // native preview view would cover these, so hide it
 
   return (
     <div
@@ -139,6 +140,7 @@ export default function App() {
           className="ml-auto w-64 rounded-md border border-zinc-200 bg-transparent px-2.5 py-1.5 text-xs outline-none focus:border-emerald-500 dark:border-zinc-800"
         />
         <button className={btn} onClick={() => setDark(!dark)} title="Toggle theme">{dark ? '☀' : '☾'}</button>
+        <button className={btn} onClick={() => setSettingsOpen(true)} title="AI Resolver Settings" aria-label="AI Resolver Settings">⚙</button>
         <button
           className="rounded-md bg-emerald-500 px-3 py-1.5 text-xs font-medium text-black hover:bg-emerald-400"
           onClick={() => safe(() => api.pickFolders().then(report))}
@@ -289,6 +291,7 @@ export default function App() {
         />
       )}
       {logsProject && <LogsModal project={logsProject} onClose={() => setLogsFor(null)} />}
+      {settingsOpen && <ResolverSettingsDrawer onClose={() => setSettingsOpen(false)} />}
 
       <div className="pointer-events-none fixed bottom-4 left-1/2 z-50 flex -translate-x-1/2 flex-col items-center gap-2">
         {notices.map((n) => (
